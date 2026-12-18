@@ -35,7 +35,7 @@ shows the decisions.
    IMAP_HOST=imap.example.org
    IMAP_PORT=993
    IMAP_INBOX_FOLDER=INBOX
-   IMAP_SPAM_FOLDER=Spam
+   IMAP_SPAM_FOLDER=spam                   # case-sensitive: seznam.cz uses "spam"
    POLL_INTERVAL=60
    SPAM_THRESHOLD=8.0
    HAM_THRESHOLD=2.0
@@ -69,6 +69,15 @@ a minute. They only affect mail scored after the change.
   through. Senders without DKIM/DMARC can't be whitelisted this way.
 - Matching uses the visible From header: exact address, or exact domain
   (subdomains are not included).
+
+Adding a sender from a message's menu also moves **that message**:
+blacklisting moves it to the spam folder, whitelisting moves it back to INBOX.
+Each message shows a green INBOX or red SPAM badge for where it is. The
+dashboard has no mailbox passwords: it queues the move in the database
+(`move_requests`) and the account's agent carries it out within a few seconds.
+Moves are skipped while `DRY_RUN` is on. A message that comes back to INBOX
+after being checked once (restored here or by hand in a mail client) is
+recognised by its content and not judged or moved again.
 
 ## Message origin
 

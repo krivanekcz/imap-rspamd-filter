@@ -73,6 +73,17 @@ def query(sql: str) -> list:
         return []
 
 
+def query_args(sql: str, args: tuple) -> list:
+    try:
+        conn = get_conn()
+        try:
+            return conn.execute(sql, args).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return []
+
+
 def get_rspamd_stat():
     req = urllib.request.Request(RSPAMD_STAT_URL)
     if RSPAMD_PASSWORD:
@@ -143,6 +154,44 @@ class ListEntry(BaseModel):
     list: str
     kind: str
     value: str
+    log_id: int | None = None   # message the entry was added from, to move it too
+
+
+def request_move(log_id: int, lst: str) -> dict | None:
+    """Queue a move of the message to where the list says it belongs.
+
+    Blacklist -> spam, whitelist -> inbox. The account's agent does the move
+    (only it has the mailbox password). Returns the request, or None when the
+    message is already in the right folder.
+    """
+    target = "spam" if lst == "blacklist" else "inbox"
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT account, COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END) AS folder "
+            "FROM logs WHERE id = ?", (log_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "No such message")
+        if row["folder"] == target:
+            return None
+        pending = conn.execute(
+            "SELECT id FROM move_requests WHERE log_id = ? AND status = 'pending' AND target = ?",
+            (log_id, target),
+        ).fetchone()
+        if pending:
+            return {"id": pending["id"], "target": target}
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO move_requests (ts, account, log_id, target) "
+                "VALUES (strftime('%Y-%m-%d %H:%M:%S', 'now'), ?, ?, ?)",
+                (row["account"], log_id, target),
+            )
+        return {"id": cur.lastrowid, "target": target}
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Can't queue the move: {exc}") from exc
+    finally:
+        conn.close()
 
 
 def _check_entry(entry: ListEntry) -> str:
@@ -189,7 +238,19 @@ def add_to_list(entry: ListEntry):
             _write_map(path, _read_map(path) + [value])
     except OSError as exc:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Can't write list: {exc}") from exc
-    return all_lists()
+    move = request_move(entry.log_id, entry.list) if entry.log_id else None
+    return {**all_lists(), "move": move}
+
+
+@app.get("/api/moves/{move_id}", dependencies=[Depends(require_auth)])
+def move_status(move_id: int):
+    rows = query_args(
+        "SELECT m.status, m.result, m.target, m.log_id, "
+        "COALESCE(l.folder, CASE WHEN l.moved = 1 THEN 'spam' ELSE 'inbox' END) AS folder "
+        "FROM move_requests m JOIN logs l ON l.id = m.log_id WHERE m.id = ?", (move_id,))
+    if not rows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such move")
+    return dict(rows[0])
 
 
 @app.post("/api/lists/remove", dependencies=[Depends(require_auth), Depends(require_same_origin)])
@@ -611,17 +672,25 @@ def origin_html(r) -> str:
     return f"<div class='origin'>{''.join(parts)}</div>"
 
 
+def folder_badge(folder: str, pending: str | None = None) -> str:
+    if pending:
+        return f"<span class='fold moving'>→ {'SPAM' if pending == 'spam' else 'INBOX'}…</span>"
+    cls = "spam" if folder == "spam" else "inbox"
+    return f"<span class='fold {cls}' title='Current folder'>{'SPAM' if cls == 'spam' else 'INBOX'}</span>"
+
+
 def message_html(r) -> str:
     decision = r["decision"]
     cls = VERDICT_CLASS.get(decision, "gray")
-    tags = []
+    tags = [folder_badge(r["folder"], r["pending_move"])]
     if r["dry_run"]:
         tags.append("<span class='tag'>dry run</span>")
-    if decision == "SPAM" and not r["dry_run"]:
-        tags.append("<span class='tag'>moved</span>" if r["moved"] else "<span class='tag warn'>not moved</span>")
+    if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"]:
+        tags.append("<span class='tag warn' title='Scored as spam but still in INBOX'>not moved</span>")
     addr, domain = sender_parts(r["sender"])
     menu = (
-        f" data-addr='{e(addr)}' data-domain='{e(domain)}' tabindex='0' role='button'"
+        f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
+        f" tabindex='0' role='button'"
         f" aria-haspopup='dialog' aria-label='Sender actions for {e(addr)}'"
         if addr else ""
     )
@@ -754,6 +823,12 @@ summary::-webkit-details-marker { display: none; }
 summary::before { content: "▸ "; } details[open] summary::before { content: "▾ "; }
 details .chips { margin-top: 6px; }
 
+.fold { font-size: 0.68rem; font-weight: 700; letter-spacing: 0.05em; padding: 1px 8px; border-radius: 6px; }
+.fold.inbox { color: var(--ham); background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.35); }
+.fold.spam { color: var(--spam); background: rgba(255,90,95,.12); border: 1px solid rgba(255,90,95,.4); }
+.fold.moving { color: var(--gray); border: 1px dashed rgba(251,191,36,.5); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+.sheet .hint { margin: 14px 0 0; }
 .origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; font-size: 0.78rem; }
 .geo { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .geo .flag { font-size: 1.05rem; line-height: 1; }
@@ -894,7 +969,7 @@ async function api(path, body) {
       headers: {'Content-Type': 'application/json', 'X-Dashboard': '1'}, body: JSON.stringify(body)});
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
-    lists = data; renderLists(); return true;
+    const {move, ...rest} = data; lists = rest; renderLists(); return {move};
   } catch (e) { toast('Failed: ' + e.message, true); return false; }
   finally { busy = false; }
 }
@@ -902,6 +977,10 @@ async function api(path, body) {
 function renderSheet() {
   const {addr, domain} = current;
   sheet.querySelector('.who').textContent = addr;
+  const f = current.card.dataset.folder;
+  document.getElementById('sheet-hint').textContent = f === 'spam'
+    ? 'This message is in Spam: whitelisting moves it back to INBOX.'
+    : 'This message is in INBOX: blacklisting moves it to Spam.';
   for (const [kind, v] of [['address', addr], ['domain', domain]]) {
     const g = sheet.querySelector(`.group[data-kind="${kind}"]`);
     g.querySelector('.label b').textContent = v;
@@ -915,8 +994,37 @@ function renderSheet() {
 }
 
 function openSheet(card) {
-  current = {addr: card.dataset.addr, domain: card.dataset.domain};
+  current = {addr: card.dataset.addr, domain: card.dataset.domain, card, logId: +card.dataset.logId};
   renderSheet(); sheet.showModal();
+}
+
+function setFolderBadge(card, folder, moving) {
+  const b = card.querySelector('.fold'); if (!b) return;
+  const label = folder === 'spam' ? 'SPAM' : 'INBOX';
+  b.className = 'fold ' + (moving ? 'moving' : folder);
+  b.textContent = moving ? `→ ${label}…` : label;
+  if (!moving) card.dataset.folder = folder;
+}
+
+async function followMove(move, card) {
+  const where = move.target === 'spam' ? 'Spam' : 'INBOX';
+  const before = card.dataset.folder;
+  setFolderBadge(card, move.target, true);
+  busy = true;
+  try {
+    for (let i = 0; i < 60; i++) {
+      await new Promise(r => setTimeout(r, 1500));
+      let m;
+      try { m = await getJSON(`/api/moves/${move.id}`); } catch (e) { continue; }
+      if (m.status === 'pending') continue;
+      setFolderBadge(card, m.folder, false);
+      if (m.status === 'done') toast(`Message moved to ${where}`);
+      else toast(`Not moved: ${m.result}`, m.status === 'failed');
+      return;
+    }
+    setFolderBadge(card, before, false);
+    toast('Move still pending; is the agent running?', true);
+  } finally { busy = false; }
 }
 
 document.querySelectorAll('.msg.menu').forEach(card => {
@@ -936,11 +1044,14 @@ sheet.addEventListener('click', async ev => {
   const value = kind === 'address' ? current.addr : current.domain;
   const lst = b.dataset.list, removing = has(lst, kind, value);
   b.disabled = true;
-  const ok = await api(removing ? '/api/lists/remove' : '/api/lists', {list: lst, kind, value});
+  const body = {list: lst, kind, value};
+  if (!removing) body.log_id = current.logId;
+  const res = await api(removing ? '/api/lists/remove' : '/api/lists', body);
   b.disabled = false;
-  if (ok) {
+  if (res) {
     renderSheet();
     toast(removing ? `Removed ${value} from ${lst}` : `Added ${value} to ${lst}`);
+    if (res.move) { sheet.close(); followMove(res.move, current.card); }
   }
 });
 
@@ -1142,8 +1253,14 @@ def dashboard():
         f", {col}" if col in have else f", NULL AS {col}"
         for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned")
     )
+    folder = "COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END)" if "folder" in have \
+        else "CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END"
+    tables = {t["name"] for t in query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    pending = ("(SELECT target FROM move_requests m WHERE m.log_id = logs.id AND m.status = 'pending' "
+               "ORDER BY m.id DESC LIMIT 1)") if "move_requests" in tables else "NULL"
     rows = query(f"""
-        SELECT ts, account, subject, sender, score, decision, symbols, dry_run, moved{extra}
+        SELECT id, ts, account, subject, sender, score, decision, symbols, dry_run, moved{extra},
+               {folder} AS folder, {pending} AS pending_move
         FROM logs
         ORDER BY id DESC
         LIMIT 50
@@ -1248,6 +1365,7 @@ def dashboard():
         <button class="act black" data-list="blacklist"></button>
       </div>
     </div>
+    <p class="hint muted small" id="sheet-hint"></p>
     <button class="cancel">Close</button>
   </div>
 </dialog>
