@@ -38,7 +38,7 @@ class _QuietPolling(logging.Filter):
     """Keep the Logs/Admin tabs' polling out of the access log; it would
     otherwise flood the very log those tabs display."""
     def filter(self, record: logging.LogRecord) -> bool:
-        return not any(p in record.getMessage() for p in ('"GET /api/logs', '"GET /api/containers'))
+        return not any(p in record.getMessage() for p in ('"GET /api/logs', '"GET /api/containers', '"GET /api/learn'))
 
 
 logging.getLogger("uvicorn.access").addFilter(_QuietPolling())
@@ -263,6 +263,120 @@ def remove_from_list(entry: ListEntry):
     except OSError as exc:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Can't write list: {exc}") from exc
     return all_lists()
+
+
+# --------------------------------------------------------------------------- filter settings, bulk learning
+# Both go through the shared DB: the agents read the threshold before each
+# inbox check and carry out learn requests for their own account.
+
+THRESHOLD_MAX = 30.0
+THRESHOLD_STEP = 0.5
+
+
+def _settings() -> dict:
+    return {r["key"]: r["value"] for r in query("SELECT key, value FROM settings")}
+
+
+def _float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def threshold_info() -> dict:
+    s = _settings()
+    ham = _float(s.get("ham_threshold"), 2.0)
+    return {
+        "spam": _float(s.get("spam_threshold"), 8.0),
+        "ham": ham,
+        "min": ham + THRESHOLD_STEP,
+        "max": THRESHOLD_MAX,
+        "step": THRESHOLD_STEP,
+        # For the "how many would be spam" preview.
+        "scores": [r["score"] for r in query(
+            "SELECT score FROM logs WHERE score IS NOT NULL ORDER BY id DESC LIMIT 200")],
+        "ready": bool(s),   # False until an agent with settings support has started
+    }
+
+
+class Threshold(BaseModel):
+    value: float
+
+
+@app.get("/api/settings/threshold", dependencies=[Depends(require_auth)])
+def get_threshold():
+    return threshold_info()
+
+
+@app.post("/api/settings/threshold", dependencies=[Depends(require_auth), Depends(require_same_origin)])
+def set_threshold(body: Threshold):
+    info = threshold_info()
+    if not info["ready"]:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "The agents haven't created the settings yet")
+    value = round(body.value / THRESHOLD_STEP) * THRESHOLD_STEP
+    if not info["min"] <= value <= THRESHOLD_MAX:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"Threshold must be between {info['min']:g} and {THRESHOLD_MAX:g}")
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO settings VALUES ('spam_threshold', ?, "
+                         "strftime('%Y-%m-%d %H:%M:%S', 'now'))", (str(value),))
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Can't save: {exc}") from exc
+    finally:
+        conn.close()
+    return threshold_info()
+
+
+def _accounts() -> list[str]:
+    return [r["account"] for r in query(
+        "SELECT account FROM folder_state UNION SELECT account FROM logs ORDER BY account")]
+
+
+def learn_info() -> dict:
+    latest = query("""
+        SELECT r.* FROM learn_requests r
+        JOIN (SELECT account, MAX(id) AS id FROM learn_requests GROUP BY account) m ON m.id = r.id
+        ORDER BY r.account""")
+    by_account = {r["account"]: dict(r) for r in latest}
+    stat = get_rspamd_stat()
+    bayes = {f.get("class") or f.get("symbol"): {"learns": f.get("revision", 0),
+                                                  "min": (f.get("classifier") or {}).get("min_learns", 200)}
+             for f in stat.get("statfiles", [])} if "error" not in stat else {}
+    return {
+        "accounts": [by_account.get(a, {"account": a}) for a in _accounts()],
+        "bayes": bayes,
+        "busy": any(r.get("status") in ("pending", "running") for r in by_account.values()),
+    }
+
+
+@app.get("/api/learn", dependencies=[Depends(require_auth)])
+def get_learn():
+    return learn_info()
+
+
+@app.post("/api/learn", dependencies=[Depends(require_auth), Depends(require_same_origin)], status_code=202)
+def start_learn():
+    accounts = _accounts()
+    if not accounts:
+        raise HTTPException(status.HTTP_409_CONFLICT, "No accounts have been checked yet")
+    conn = get_conn()
+    try:
+        with conn:
+            for account in accounts:
+                busy = conn.execute(
+                    "SELECT 1 FROM learn_requests WHERE account = ? AND status IN ('pending', 'running')",
+                    (account,)).fetchone()
+                if not busy:
+                    conn.execute("INSERT INTO learn_requests (ts, account) "
+                                 "VALUES (strftime('%Y-%m-%d %H:%M:%S', 'now'), ?)", (account,))
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Can't queue learning: {exc}") from exc
+    finally:
+        conn.close()
+    return learn_info()
 
 
 # --------------------------------------------------------------------------- docker (logs, restarts)
@@ -908,6 +1022,23 @@ code { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; font-size
 .jump { position: absolute; right: 24px; bottom: 24px; box-shadow: 0 4px 20px rgba(0,0,0,.6); }
 
 .containers { display: grid; gap: 8px; }
+.thr-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.thr-val { font-size: 2rem; font-weight: 700; color: var(--spam); font-variant-numeric: tabular-nums; }
+.slider { -webkit-appearance: none; appearance: none; width: 100%; height: 28px; background: transparent; margin: 8px 0 2px; touch-action: pan-y; }
+.slider::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--ham), var(--gray) 35%, var(--spam)); }
+.slider::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--ham), var(--gray) 35%, var(--spam)); }
+.slider::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -10px; border-radius: 50%; background: var(--text); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--line); }
+.slider::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: var(--text); border: 3px solid var(--bg); }
+.scale { display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); }
+.row-btns { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.bayes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
+.bayes > div { background: var(--card2); border-radius: 14px; padding: 10px 14px; }
+.bayes b { font-size: 1.3rem; font-variant-numeric: tabular-nums; }
+.meter { height: 5px; border-radius: 3px; background: var(--line); margin-top: 6px; overflow: hidden; }
+.meter > i { display: block; height: 100%; background: var(--accent); }
+.meter.full > i { background: var(--ham); }
+.learn-acc { background: var(--card2); border-radius: 14px; padding: 10px 14px; margin-top: 8px; }
+.learn-acc .name { font-weight: 600; }
 .ctr { display: flex; align-items: center; gap: 12px; background: var(--card2); border-radius: 14px; padding: 12px 14px; }
 .ctr .info { flex: 1; min-width: 0; }
 .ctr .name { font-weight: 600; }
@@ -1103,8 +1234,11 @@ async function getJSON(url) {
   if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
   return data;
 }
-async function postJSON(url) {
-  const r = await fetch(url, {method: 'POST', credentials: 'same-origin', headers: {'X-Dashboard': '1'}});
+async function postJSON(url, body) {
+  const headers = {'X-Dashboard': '1'};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const r = await fetch(url, {method: 'POST', credentials: 'same-origin', headers,
+                              body: body === undefined ? undefined : JSON.stringify(body)});
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
   return data;
@@ -1204,7 +1338,101 @@ async function loadContainers() {
     }
   } catch (e) { adminErr.hidden = false; adminErr.textContent = 'Can\'t load containers: ' + e.message; }
 }
-function startAdmin() { if (!adminTimer) { loadContainers(); adminTimer = setInterval(loadContainers, 3000); } }
+function startAdmin() {
+  if (adminTimer) return;
+  loadContainers(); loadThreshold(); loadLearn();
+  adminTimer = setInterval(() => { loadContainers(); loadLearn(); }, 3000);
+}
+
+// threshold slider
+const thr = {el: document.getElementById('thr'), val: document.getElementById('thr-val'),
+             prev: document.getElementById('thr-preview'), save: document.getElementById('thr-save'),
+             reset: document.getElementById('thr-reset'), info: null};
+const f1 = x => Number(x).toFixed(1);
+function thrPreview() {
+  const i = thr.info; if (!i) return;
+  const v = Number(thr.el.value);
+  thr.val.textContent = f1(v);
+  const n = i.scores.filter(s => s >= v).length, now = i.scores.filter(s => s >= i.spam).length;
+  thr.prev.textContent = i.scores.length
+    ? `Of the last ${i.scores.length} checked messages, ${n} would be spam` + (v !== i.spam ? ` (${now} now).` : '.')
+    : 'No checked messages yet to preview against.';
+  const changed = v !== i.spam;
+  thr.save.disabled = !changed; thr.reset.hidden = !changed;
+}
+async function loadThreshold() {
+  try {
+    const i = await getJSON('/api/settings/threshold');
+    if (thr.info && Number(thr.el.value) !== thr.info.spam) { thr.info = i; return thrPreview(); } // keep an unsaved edit
+    thr.info = i;
+    Object.assign(thr.el, {min: i.min, max: i.max, step: i.step}); thr.el.value = i.spam;
+    document.getElementById('thr-min').textContent = f1(i.min);
+    document.getElementById('thr-max').textContent = f1(i.max);
+    document.getElementById('thr-ham').textContent = f1(i.ham);
+    thr.el.disabled = !i.ready;
+    thrPreview();
+  } catch (e) { thr.prev.textContent = 'Can\'t load the threshold: ' + e.message; }
+}
+thr.el.addEventListener('input', thrPreview);
+thr.reset.addEventListener('click', () => { thr.el.value = thr.info.spam; thrPreview(); });
+thr.save.addEventListener('click', async () => {
+  thr.save.disabled = true;
+  try {
+    thr.info = await postJSON('/api/settings/threshold', {value: Number(thr.el.value)});
+    thr.el.value = thr.info.spam; thrPreview();
+    toast(`Spam threshold set to ${f1(thr.info.spam)}`);
+  } catch (e) { toast('Failed: ' + e.message, true); thrPreview(); }
+});
+
+// bulk learning
+const learnBtn = document.getElementById('learn-btn'), learnBox = document.getElementById('learn-status'),
+      bayesBox = document.getElementById('bayes');
+function learnLine(a) {
+  if (!a.status) return 'Not run yet';
+  if (a.status === 'pending') return 'Waiting for the agent…';
+  if (a.status === 'running') return a.total == null ? 'Opening the Spam folder…' : `Learning… ${a.done} of ${a.total}`;
+  const when = (a.done_ts || '').slice(0, 16).replace('T', ' ');
+  return (a.status === 'failed' ? 'Failed: ' : 'Done: ') + (a.result || '') + (when ? ` · ${when} UTC` : '');
+}
+function renderLearn(d) {
+  bayesBox.innerHTML = '';
+  for (const [cls, label] of [['spam', 'Spam learned'], ['ham', 'Ham learned']]) {
+    const b = d.bayes[cls]; if (!b) continue;
+    const box = document.createElement('div');
+    const pct = Math.min(100, Math.round(100 * b.learns / b.min));
+    box.innerHTML = `<div class="muted small"></div><b></b> <span class="muted small"></span>` +
+                    `<div class="meter${pct >= 100 ? ' full' : ''}"><i style="width:${pct}%"></i></div>`;
+    box.querySelector('div').textContent = label;
+    box.querySelector('b').textContent = b.learns;
+    box.querySelector('span').textContent = `/ ${b.min} needed`;
+    bayesBox.appendChild(box);
+  }
+  learnBox.innerHTML = '';
+  for (const a of d.accounts) {
+    const row = document.createElement('div'); row.className = 'learn-acc';
+    const n = document.createElement('div'); n.className = 'name'; n.textContent = a.account;
+    const st = document.createElement('div');
+    st.className = 'small ' + (a.status === 'failed' ? 'error' : 'muted'); st.textContent = learnLine(a);
+    row.append(n, st);
+    if (a.status === 'running' && a.total) {
+      const m = document.createElement('div'); m.className = 'meter';
+      m.innerHTML = `<i style="width:${Math.round(100 * a.done / a.total)}%"></i>`; row.appendChild(m);
+    }
+    learnBox.appendChild(row);
+  }
+  learnBtn.disabled = d.busy;
+  learnBtn.textContent = d.busy ? 'Learning…' : 'Learn from Spam folder';
+}
+async function loadLearn() {
+  try { renderLearn(await getJSON('/api/learn')); }
+  catch (e) { learnBox.textContent = 'Can\'t load learning status: ' + e.message; }
+}
+learnBtn.addEventListener('click', async () => {
+  if (!confirm('Teach rspamd that every message in the Spam folders is spam?')) return;
+  learnBtn.disabled = true;
+  try { renderLearn(await postJSON('/api/learn')); toast('Learning started'); }
+  catch (e) { toast('Failed: ' + e.message, true); learnBtn.disabled = false; }
+});
 function stopAdmin() { clearInterval(adminTimer); adminTimer = null; }
 
 async function waitForDashboard() {
@@ -1331,6 +1559,29 @@ def dashboard():
   </div>
 
   <div class="tab" id="tab-admin" role="tabpanel" hidden>
+    <section class="card">
+      <h2>Spam threshold</h2>
+      <div class="thr-head"><span class="muted">Move to Spam at score ≥</span><span class="thr-val" id="thr-val">–</span></div>
+      <input type="range" class="slider" id="thr" min="2.5" max="30" step="0.5" aria-label="Spam threshold">
+      <div class="scale"><span id="thr-min"></span><span id="thr-max"></span></div>
+      <p class="small" id="thr-preview"></p>
+      <p class="muted small">Lower catches more spam but risks false positives. Applies to new mail from the
+      next check on; messages already checked stay where they are. Scores at or below
+      <span id="thr-ham"></span> count as ham, between the two as grayzone.</p>
+      <div class="row-btns">
+        <button class="btn" id="thr-save" disabled>Save</button>
+        <button class="btn" id="thr-reset" hidden>Undo</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>Bayes learning</h2>
+      <p class="muted small">Teaches rspamd's Bayes filter that every message in each account's Spam folder is
+      spam. The folder is only read, nothing is moved. Messages learned before, and the ones this filter moved
+      there itself, are skipped. Bayes starts scoring once it has learned enough spam <em>and</em> ham.</p>
+      <div class="bayes" id="bayes"></div>
+      <button class="btn" id="learn-btn">Learn from Spam folder</button>
+      <div id="learn-status"></div>
+    </section>
     <section class="card">
       <h2>Containers</h2>
       <p class="muted small">Restart stops and starts a container with its current config and image.
