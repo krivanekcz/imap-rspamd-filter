@@ -105,7 +105,16 @@ docker compose exec agent-ucet1 python main.py --backfill-origin
 - **Overview**: verdicts, rspamd stats, recent messages, sender lists.
 - **Logs**: live logs of every container in the stack (polled every 2 s),
   filterable by container or to errors/warnings only.
-- **Admin**: container status and restart buttons, plus "Restart all"
+- **Admin**:
+  - **Spam threshold** slider: the score at which new mail is moved to spam,
+    with a preview of how many recent messages it would catch. Stored in the
+    database and picked up by the agents at their next check; `SPAM_THRESHOLD`
+    in `.env.common` is only the default until it is first changed here.
+  - **Learn from Spam folder**: each agent reads its account's spam folder
+    (read-only) and teaches rspamd's Bayes every message as spam, skipping ones
+    learned before and the ones the filter moved there itself. Shows progress
+    and how many spam/ham learns Bayes has (it needs 200 of each).
+  - Container status and restart buttons, plus "Restart all"
   (unbound, redis, rspamd first, the dashboard last). Restart keeps the current
   config and image; after code or compose changes run
   `docker compose up -d --build` on the server instead.
@@ -123,7 +132,7 @@ still read all logs and restart containers.
 | Variable | Default | Meaning |
 |---|---|---|
 | `DRY_RUN` | `true` | Score and log only, never move mail |
-| `SPAM_THRESHOLD` / `HAM_THRESHOLD` | `8.0` / `2.0` | Score ≥ spam threshold is moved; between the two is logged as GRAYZONE |
+| `SPAM_THRESHOLD` / `HAM_THRESHOLD` | `8.0` / `2.0` | Score ≥ spam threshold is moved; between the two is logged as GRAYZONE. The spam threshold is only the initial default: once set from the dashboard's Admin tab, that value wins |
 | `INITIAL_SCAN_DAYS` | `1` | On first start, or when the server resets UIDVALIDITY, also check messages from this many days back |
 | `RSPAMD_PASS_IP` | `false` | Pass the sender's IP and HELO (from `Received` headers) to rspamd so SPF and IP blocklists work. See below |
 | `TRUSTED_RELAYS` | empty | Comma-separated CIDRs of your provider's own public relays, skipped when looking for the sender's IP |
@@ -151,4 +160,5 @@ or `IMAP_USER`) are always passed.
 rspamd's Bayes classifier needs about 200 spam and 200 ham messages before it
 contributes to scores. With `LEARN_ENABLED=true`, anything the user drags into
 the spam folder is learned as spam. Point `LEARN_HAM_FOLDER` at a folder where
-false positives get rescued to learn ham.
+false positives get rescued to learn ham. For a one-off pass over everything
+already in the spam folder, use **Learn from Spam folder** in the Admin tab.

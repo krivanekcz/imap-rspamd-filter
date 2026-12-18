@@ -131,6 +131,38 @@ def init_db() -> None:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS move_requests_pending ON move_requests (account, status)")
+        # Bulk Bayes learning the dashboard asks for, one request per account.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS learn_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                account TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'spam',
+                status TEXT NOT NULL DEFAULT 'pending',
+                total INTEGER,
+                done INTEGER NOT NULL DEFAULT 0,
+                learned INTEGER NOT NULL DEFAULT 0,
+                already INTEGER NOT NULL DEFAULT 0,
+                skipped INTEGER NOT NULL DEFAULT 0,
+                result TEXT,
+                done_ts TEXT
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS learn_requests_pending ON learn_requests (account, status)")
+        # A learn cut short by a restart starts over; learned messages are skipped then.
+        conn.execute("UPDATE learn_requests SET status = 'pending' WHERE account = ? AND status = 'running'",
+                     (ACCOUNT_NAME,))
+        # Settings changed from the dashboard. The env value is only the first default.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_ts TEXT NOT NULL
+            )
+        """)
+        conn.execute("INSERT OR IGNORE INTO settings VALUES ('spam_threshold', ?, ?)", (str(SPAM_THRESHOLD), _now()))
+        # Informational, so the dashboard keeps the spam threshold above it.
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('ham_threshold', ?, ?)", (str(HAM_THRESHOLD), _now()))
         conn.execute("CREATE INDEX IF NOT EXISTS logs_account_uid ON logs (account, uidvalidity, uid)")
         conn.execute("CREATE INDEX IF NOT EXISTS logs_msg_hash ON logs (msg_hash)")
 
@@ -238,6 +270,25 @@ def moved_by_us(msg_hash: str) -> bool:
             "SELECT 1 FROM logs WHERE account = ? AND msg_hash = ? AND moved = 1 LIMIT 1",
             (ACCOUNT_NAME, msg_hash),
         ).fetchone() is not None
+
+
+def spam_threshold() -> float:
+    """The spam threshold set in the dashboard (falls back to SPAM_THRESHOLD)."""
+    global _threshold_seen
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'spam_threshold'").fetchone()
+        value = float(row[0]) if row else SPAM_THRESHOLD
+    except (sqlite3.Error, ValueError) as exc:
+        log.warning("Can't read the spam threshold (%s), using %.1f", exc, SPAM_THRESHOLD)
+        value = SPAM_THRESHOLD
+    if value != _threshold_seen:
+        log.info("Spam threshold: %.1f (ham at or below %.1f)", value, HAM_THRESHOLD)
+        _threshold_seen = value
+    return value
+
+
+_threshold_seen: float | None = None
 
 
 def _now() -> str:
@@ -648,6 +699,77 @@ def process_move_requests() -> None:
                 )
 
 
+def _learn_update(req_id: int, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    with db() as dbc:
+        dbc.execute(f"UPDATE learn_requests SET {cols} WHERE id = ?", (*fields.values(), req_id))
+
+
+def bulk_learn_spam(req_id: int) -> tuple[str, str]:
+    """Learn every message in the spam folder as spam, oldest first.
+
+    The folder is opened read-only (EXAMINE, BODY.PEEK): nothing in the
+    mailbox changes. Messages learned before are skipped, and so are the
+    ones this filter moved itself (learning those would only reinforce its
+    own verdicts).
+    """
+    counts = {"done": 0, "learned": 0, "already": 0, "skipped": 0}
+    with imap_login() as conn:
+        folder = LEARN_SPAM_FOLDER or IMAP_SPAM
+        typ, data = conn.select(_q(folder), readonly=True)
+        if typ != "OK":
+            return "failed", f"cannot open {folder}: {data}"
+        uidvalidity = _resp_int(conn, "UIDVALIDITY")
+        uids = _search(conn, "ALL")
+        _learn_update(req_id, total=len(uids))
+        log.info("Bulk learn #%d: %d message(s) in %s", req_id, len(uids), folder)
+        for n, uid in enumerate(uids, 1):
+            if is_learned(folder, uidvalidity, uid):
+                counts["already"] += 1
+            else:
+                raw_eml = fetch(conn, uid)
+                if raw_eml is None:
+                    counts["skipped"] += 1
+                else:
+                    msg = message_from_bytes(raw_eml)
+                    if moved_by_us(hashlib.sha256(raw_eml).hexdigest()):
+                        result = "skipped (moved by filter)"
+                    else:
+                        try:
+                            result = learn_rspamd(raw_eml, "spam")
+                        except TransientError as exc:
+                            _learn_update(req_id, **counts)
+                            return "failed", str(exc)
+                    log_learned(folder, uidvalidity, uid, "spam", msg, result)
+                    key = "learned" if result == "learned" else "already" if result == "already learned" else "skipped"
+                    counts[key] += 1
+            counts["done"] = n
+            if n % 10 == 0 or n == len(uids):
+                _learn_update(req_id, **counts)
+    summary = f"{counts['learned']} learned, {counts['already']} already learned, {counts['skipped']} skipped"
+    log.info("Bulk learn #%d done: %s", req_id, summary)
+    return "done", summary
+
+
+def process_learn_requests() -> None:
+    with db() as dbc:
+        ids = [r[0] for r in dbc.execute(
+            "SELECT id FROM learn_requests WHERE account = ? AND status = 'pending' ORDER BY id",
+            (ACCOUNT_NAME,),
+        )]
+    for req_id in ids:
+        _learn_update(req_id, status="running")
+        try:
+            status, result = bulk_learn_spam(req_id)
+        except (imaplib.IMAP4.abort, OSError) as exc:
+            _learn_update(req_id, status="pending")  # connection trouble: retry shortly
+            raise TransientError(f"bulk learn #{req_id} interrupted: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - report it to the dashboard
+            log.exception("Bulk learn #%d failed", req_id)
+            status, result = "failed", str(exc)
+        _learn_update(req_id, status=status, result=result, done_ts=_now())
+
+
 # -------------------------------------------------------------------- cycles
 
 
@@ -655,6 +777,7 @@ def process_inbox(conn: imaplib.IMAP4) -> None:
     uidvalidity, _ = select(conn, IMAP_INBOX)
     migrate_legacy_inbox_state(uidvalidity)
     uidvalidity, uids, baseline = pending_uids(conn, IMAP_INBOX, is_logged)
+    threshold = spam_threshold()
 
     for uid in uids:
         raw_eml = fetch(conn, uid)
@@ -672,7 +795,7 @@ def process_inbox(conn: imaplib.IMAP4) -> None:
             top_symbols = sorted(result["symbols"].items(), key=lambda x: abs(x[1]), reverse=True)[:5]
 
             moved = False
-            if score >= SPAM_THRESHOLD:
+            if score >= threshold:
                 decision = "SPAM"
             elif score <= HAM_THRESHOLD:
                 decision = "HAM"
@@ -793,6 +916,10 @@ def main() -> None:
                 process_move_requests()
             except Exception as exc:
                 log.error("Dashboard moves: %s (will retry)", exc)
+            try:
+                process_learn_requests()
+            except Exception as exc:
+                log.error("Dashboard learning: %s (will retry)", exc)
             time.sleep(MOVE_CHECK_INTERVAL)
 
 
