@@ -11,6 +11,7 @@ shows the decisions.
 | `redis` | Bayes and rspamd state (valkey) |
 | `unbound` | Local resolver so RBL lookups aren't refused |
 | `web-ui` | Dashboard on `:8000`, HTTP basic auth |
+| `docker-proxy` | Gate to the Docker API for the dashboard's Logs and Admin tabs |
 
 ## Setup
 
@@ -68,6 +69,24 @@ a minute. They only affect mail scored after the change.
   through. Senders without DKIM/DMARC can't be whitelisted this way.
 - Matching uses the visible From header: exact address, or exact domain
   (subdomains are not included).
+
+## Dashboard tabs
+
+- **Overview**: verdicts, rspamd stats, recent messages, sender lists.
+- **Logs**: live logs of every container in the stack (polled every 2 s),
+  filterable by container or to errors/warnings only.
+- **Admin**: container status and restart buttons, plus "Restart all"
+  (unbound, redis, rspamd first, the dashboard last). Restart keeps the current
+  config and image; after code or compose changes run
+  `docker compose up -d --build` on the server instead.
+
+The dashboard doesn't get the Docker socket itself: `docker-proxy` (HAProxy,
+`docker-proxy/haproxy.cfg`) only lets through listing and inspecting
+containers, reading logs and restarting, and refuses everything else
+(creating containers, exec, stop/kill, images, volumes...). It sits on an
+internal network that only `web-ui` can reach, and the dashboard only touches
+containers of its own compose project. Anyone with the dashboard password can
+still read all logs and restart containers.
 
 ## Agent settings
 

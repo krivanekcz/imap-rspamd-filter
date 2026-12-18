@@ -1,11 +1,18 @@
+import http.client
 import json
+import logging
 import os
 import re
 import secrets
+import socket
 import sqlite3
+import struct
 import tempfile
 import threading
+import time
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from email.utils import parseaddr
 from html import escape
 
@@ -20,8 +27,19 @@ RSPAMD_PASSWORD = os.getenv("RSPAMD_PASSWORD", "")
 DASHBOARD_USER = os.getenv("DASHBOARD_USER", "admin")
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 LISTS_DIR = os.getenv("LISTS_DIR", "/lists")
+DOCKER_API_URL = os.getenv("DOCKER_API_URL", "")
 
 app = FastAPI(title="Mail Filter Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class _QuietPolling(logging.Filter):
+    """Keep the Logs/Admin tabs' polling out of the access log; it would
+    otherwise flood the very log those tabs display."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not any(p in record.getMessage() for p in ('"GET /api/logs', '"GET /api/containers'))
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietPolling())
 security = HTTPBasic()
 
 
@@ -182,6 +200,213 @@ def remove_from_list(entry: ListEntry):
     except OSError as exc:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Can't write list: {exc}") from exc
     return all_lists()
+
+
+# --------------------------------------------------------------------------- docker (logs, restarts)
+# Talks to docker-proxy, which only lets list/inspect/logs/restart through.
+# Only containers of this compose project are ever shown or touched.
+
+# Restart-all order: dependencies first, the proxy and the dashboard itself last.
+RESTART_ORDER = ["unbound", "redis", "rspamd"]
+SELF_SERVICE = "web-ui"
+PROXY_SERVICE = "docker-proxy"
+_restarting: dict[str, float] = {}   # service -> started (epoch); shown in the Admin tab
+_restart_lock = threading.Lock()
+
+
+class DockerError(Exception):
+    pass
+
+
+def _docker(method: str, path: str, timeout: float = 10) -> tuple[int, bytes]:
+    if not DOCKER_API_URL:
+        raise DockerError("DOCKER_API_URL is not set")
+    u = urllib.parse.urlsplit(DOCKER_API_URL)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+    try:
+        conn.request(method, path)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    except (OSError, http.client.HTTPException) as exc:
+        raise DockerError(f"Docker API unreachable: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _docker_json(path: str):
+    code, body = _docker("GET", path)
+    if code != 200:
+        raise DockerError(f"Docker API {path.split('?')[0]}: HTTP {code}")
+    return json.loads(body)
+
+
+_project: str | None = None
+
+
+def compose_project() -> str:
+    """The project this dashboard belongs to, read from its own container labels."""
+    global _project
+    if _project is None:
+        me = _docker_json(f"/containers/{urllib.parse.quote(socket.gethostname())}/json")
+        _project = me["Config"]["Labels"].get("com.docker.compose.project", "")
+        if not _project:
+            raise DockerError("dashboard is not running under docker compose")
+    return _project
+
+
+def project_containers() -> list[dict]:
+    flt = json.dumps({"label": [f"com.docker.compose.project={compose_project()}"]})
+    out = []
+    for c in _docker_json("/containers/json?all=1&filters=" + urllib.parse.quote(flt)):
+        labels = c.get("Labels", {})
+        status = c.get("Status", "")
+        health = "healthy" if "(healthy)" in status else "unhealthy" if "(unhealthy)" in status else \
+            "starting" if "health: starting" in status else ""
+        out.append({
+            "service": labels.get("com.docker.compose.service", c["Names"][0].lstrip("/")),
+            "id": c["Id"],
+            "state": c.get("State", ""),
+            "status": status,
+            "health": health,
+            "image": c.get("Image", ""),
+            "restarting": c.get("State") == "restarting" or
+                          labels.get("com.docker.compose.service") in _restarting,
+        })
+    return sorted(out, key=lambda c: c["service"])
+
+
+def _parse_ts(ts: str) -> int:
+    """'2026-12-18T17:24:01.066123456Z' -> ns since epoch (Docker trims trailing zeros)."""
+    main, _, frac = ts.rstrip("Z").partition(".")
+    sec = datetime.strptime(main, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    return int(sec) * 1_000_000_000 + int((frac + "000000000")[:9])
+
+
+def _demux(raw: bytes) -> list[tuple[str, str]]:
+    """Split Docker's multiplexed log stream into (stream, line)."""
+    lines, i = [], 0
+    while i + 8 <= len(raw) and raw[i] in (0, 1, 2) and raw[i + 1:i + 4] == b"\0\0\0":
+        stream, size = raw[i], struct.unpack(">I", raw[i + 4:i + 8])[0]
+        chunk = raw[i + 8:i + 8 + size]
+        i += 8 + size
+        name = "stderr" if stream == 2 else "stdout"
+        lines += [(name, ln) for ln in chunk.decode("utf-8", "replace").splitlines()]
+    if i == 0 and raw:  # TTY container: plain text
+        lines = [("stdout", ln) for ln in raw.decode("utf-8", "replace").splitlines()]
+    return lines
+
+
+def container_logs(cid: str, since_ns: int, tail: int) -> list[dict]:
+    q = {"stdout": 1, "stderr": 1, "timestamps": 1, "tail": tail}
+    if since_ns:
+        q["since"] = f"{since_ns // 1_000_000_000}.{since_ns % 1_000_000_000:09d}"
+    code, body = _docker("GET", f"/containers/{cid}/logs?{urllib.parse.urlencode(q)}")
+    if code != 200:
+        raise DockerError(f"logs: HTTP {code}")
+    out = []
+    for stream, line in _demux(body):
+        ts, _, text = line.partition(" ")
+        try:
+            ns = _parse_ts(ts)
+        except ValueError:
+            continue
+        if ns > since_ns:
+            out.append({"ns": ns, "s": stream, "t": text})
+    return out
+
+
+def _wait_for_proxy(seconds: float) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            _docker("GET", "/containers/json?limit=1", timeout=2)
+            return
+        except DockerError:
+            time.sleep(1)
+
+
+def _restart_services(services: list[str]) -> None:
+    by_service = {c["service"]: c["id"] for c in project_containers()}
+    for svc in services:
+        cid = by_service.get(svc)
+        if not cid:
+            _restarting.pop(svc, None)
+            continue
+        if svc == SELF_SERVICE:
+            time.sleep(1)  # let the HTTP response reach the browser first
+        try:
+            _docker("POST", f"/containers/{cid}/restart?t=10", timeout=40)
+        except DockerError:
+            pass  # restarting the proxy (or ourselves) cuts the connection
+        finally:
+            _restarting.pop(svc, None)
+        if svc == PROXY_SERVICE:
+            _wait_for_proxy(30)
+
+
+def start_restart(services: list[str]) -> None:
+    with _restart_lock:
+        busy = [s for s in services if s in _restarting]
+        if busy:
+            raise HTTPException(status.HTTP_409_CONFLICT, f"Already restarting: {', '.join(busy)}")
+        now = time.time()
+        for svc in services:
+            _restarting[svc] = now
+    threading.Thread(target=_restart_services, args=(services,), daemon=True).start()
+
+
+def _docker_call(fn):
+    try:
+        return fn()
+    except DockerError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+
+
+@app.get("/api/containers", dependencies=[Depends(require_auth)])
+def api_containers():
+    return _docker_call(project_containers)
+
+
+@app.get("/api/logs", dependencies=[Depends(require_auth)])
+def api_logs(since: int = 0, tail: int = 200):
+    """New log lines of all project containers since a ns cursor, oldest first."""
+    tail = max(1, min(tail, 1000))
+
+    def collect():
+        lines, errors = [], []
+        for c in project_containers():
+            if c["state"] not in ("running", "restarting", "exited"):
+                continue
+            try:
+                lines += [{**ln, "c": c["service"]} for ln in container_logs(c["id"], since, tail)]
+            except DockerError as exc:
+                errors.append(f"{c['service']}: {exc}")
+        lines.sort(key=lambda ln: ln["ns"])
+        cursor = max([since] + [ln["ns"] for ln in lines])
+        return {"lines": lines[-2000:], "cursor": cursor, "errors": errors}
+
+    return _docker_call(collect)
+
+
+@app.post("/api/containers/{service}/restart",
+          dependencies=[Depends(require_auth), Depends(require_same_origin)], status_code=202)
+def api_restart(service: str):
+    services = {c["service"] for c in _docker_call(project_containers)}
+    if service not in services:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such service in this stack")
+    start_restart([service])
+    return {"restarting": [service]}
+
+
+@app.post("/api/restart-all", dependencies=[Depends(require_auth), Depends(require_same_origin)], status_code=202)
+def api_restart_all():
+    services = [c["service"] for c in _docker_call(project_containers)]
+    tail = [s for s in (PROXY_SERVICE, SELF_SERVICE) if s in services]
+    first = [s for s in RESTART_ORDER if s in services]
+    middle = sorted(s for s in services if s not in first and s not in tail)
+    order = first + middle + tail
+    start_restart(order)
+    return {"restarting": order}
 
 
 # --------------------------------------------------------------------------- rendering
@@ -486,7 +711,49 @@ dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
   font-size: 0.85rem; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10; max-width: 90vw; }
 .toast.show { opacity: 1; } .toast.err { color: var(--spam); }
 
+.tabs { display: flex; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+        padding: 4px; position: sticky; top: max(8px, env(safe-area-inset-top)); z-index: 5; }
+.tabs a { flex: 1; text-align: center; padding: 9px 10px; border-radius: 10px; color: var(--muted);
+          text-decoration: none; font-weight: 600; font-size: 0.9rem; -webkit-tap-highlight-color: transparent; }
+.tabs a.on { background: var(--card2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
+.tab { display: grid; gap: 14px; min-width: 0; }
+.tab[hidden] { display: none; }
+code { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; font-size: 0.85em;
+       background: var(--card2); padding: 1px 5px; border-radius: 6px; }
+
+.btn { font: inherit; font-weight: 600; font-size: 0.9rem; padding: 10px 16px; border-radius: 12px;
+       border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
+.btn.small { font-size: 0.8rem; padding: 6px 12px; border-radius: 10px; }
+.btn.danger { color: var(--spam); border-color: rgba(255,90,95,.35); }
+.btn:disabled { opacity: .5; cursor: default; }
+
+.logs-card { position: relative; padding: 12px; }
+.logbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.fchip { font: inherit; font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+         border: 1px solid var(--line); background: var(--card2); color: var(--muted); }
+.fchip.on { color: var(--text); border-color: var(--accent); }
+.toggle { font-size: 0.8rem; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
+.logview { background: #050506; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px;
+  height: calc(100dvh - 230px); min-height: 300px; overflow: auto; overscroll-behavior: contain;
+  font: 11.5px/1.5 ui-monospace, "SF Mono", "Roboto Mono", monospace; }
+.logview .ln { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 0; }
+.logview .ln .c { font-weight: 700; margin-right: 6px; }
+.logview .ln .ts { color: #5b5b66; margin-right: 6px; }
+.logview .ln.err { color: var(--spam); } .logview .ln.warn { color: var(--gray); }
+.jump { position: absolute; right: 24px; bottom: 24px; box-shadow: 0 4px 20px rgba(0,0,0,.6); }
+
+.containers { display: grid; gap: 8px; }
+.ctr { display: flex; align-items: center; gap: 12px; background: var(--card2); border-radius: 14px; padding: 12px 14px; }
+.ctr .info { flex: 1; min-width: 0; }
+.ctr .name { font-weight: 600; }
+.ctr .st { font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
+.ctr .led { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.ctr .led.ok { background: var(--ham); box-shadow: 0 0 8px var(--ham); }
+.ctr .led.warn { background: var(--gray); box-shadow: 0 0 8px var(--gray); }
+.ctr .led.bad { background: var(--spam); box-shadow: 0 0 8px var(--spam); }
+
 @media (min-width: 700px) {
+  .tabs { max-width: 420px; }
   dialog.sheet { max-width: 440px; margin: auto; border-radius: 22px; }
   .sheet .grab { display: none; }
   body { padding: 28px; }
@@ -499,7 +766,7 @@ dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
 }
 """
 
-JS = """
+JS = r"""
 const fmt = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit'});
 const day = new Intl.DateTimeFormat(undefined, {day: 'numeric', month: 'short'});
 const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -516,7 +783,7 @@ document.getElementById('updated').textContent = fmt.format(new Date());
 
 // Refresh every 30 s, but not while the user is in the middle of something.
 setInterval(() => {
-  if (!document.querySelector('dialog[open], details[open]') && !busy) location.reload();
+  if (activeTab() === 'overview' && !document.querySelector('dialog[open], details[open]') && !busy) location.reload();
 }, 30000);
 
 let lists = JSON.parse(document.getElementById('lists-data').textContent);
@@ -613,6 +880,161 @@ document.getElementById('lists').addEventListener('click', async ev => {
   if (!confirm(`Remove ${value} from the ${list}?`)) return;
   if (await api('/api/lists/remove', {list, kind, value})) toast(`Removed ${value} from ${list}`);
 });
+
+// ------------------------------------------------------------------ tabs
+const TABS = ['overview', 'logs', 'admin'];
+function activeTab() { const t = location.hash.slice(1); return TABS.includes(t) ? t : 'overview'; }
+function showTab() {
+  const t = activeTab();
+  for (const name of TABS) {
+    document.getElementById('tab-' + name).hidden = name !== t;
+    const a = document.querySelector(`.tabs a[data-tab="${name}"]`);
+    a.classList.toggle('on', name === t); a.setAttribute('aria-selected', name === t);
+  }
+  if (t === 'logs') startLogs(); else stopLogs();
+  if (t === 'admin') startAdmin(); else stopAdmin();
+}
+window.addEventListener('hashchange', showTab);
+
+async function getJSON(url) {
+  const r = await fetch(url, {credentials: 'same-origin'});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
+  return data;
+}
+async function postJSON(url) {
+  const r = await fetch(url, {method: 'POST', credentials: 'same-origin', headers: {'X-Dashboard': '1'}});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
+  return data;
+}
+
+// ------------------------------------------------------------------ logs
+const COLORS = ['#7c9cff', '#34d399', '#fbbf24', '#f472b6', '#38bdf8', '#a78bfa', '#fb923c', '#4ade80'];
+const colorOf = {}; let colorN = 0;
+const logView = document.getElementById('log-view'), jumpBtn = document.getElementById('log-jump');
+const logErr = document.getElementById('log-error'), filterBox = document.getElementById('log-filter');
+let logCursor = 0, logTimer = null, logPaused = false, logFilter = '', logBusy = false;
+const MAX_LINES = 3000;
+const ERR_RE = /\b(error|err|crit|critical|fatal|traceback|exception)\b/i, WARN_RE = /\b(warn|warning)\b/i;
+const tsFmt = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+
+function atBottom() { return logView.scrollHeight - logView.scrollTop - logView.clientHeight < 40; }
+function applyFilter(el) {
+  const errorsOnly = document.getElementById('log-errors').checked;
+  el.hidden = (logFilter && el.dataset.c !== logFilter) || (errorsOnly && !el.classList.contains('err') && !el.classList.contains('warn'));
+}
+function addFilterChip(c) {
+  if (filterBox.querySelector(`[data-c="${CSS.escape(c)}"]`)) return;
+  const b = document.createElement('button'); b.className = 'fchip'; b.dataset.c = c; b.textContent = c;
+  b.style.borderLeft = `3px solid ${colorOf[c]}`;
+  const chips = [...filterBox.querySelectorAll('.fchip')].slice(1);
+  const after = chips.find(x => x.dataset.c > c);
+  after ? filterBox.insertBefore(b, after) : filterBox.appendChild(b);
+}
+filterBox.addEventListener('click', ev => {
+  const b = ev.target.closest('.fchip'); if (!b) return;
+  logFilter = b.dataset.c;
+  filterBox.querySelectorAll('.fchip').forEach(x => x.classList.toggle('on', x === b));
+  logView.querySelectorAll('.ln').forEach(applyFilter); logView.scrollTop = logView.scrollHeight;
+});
+document.getElementById('log-errors').addEventListener('change', () => {
+  logView.querySelectorAll('.ln').forEach(applyFilter); logView.scrollTop = logView.scrollHeight;
+});
+document.getElementById('log-pause').addEventListener('click', ev => {
+  logPaused = !logPaused; ev.target.textContent = logPaused ? 'Resume' : 'Pause';
+  if (!logPaused) pollLogs();
+});
+logView.addEventListener('scroll', () => { jumpBtn.hidden = atBottom(); });
+jumpBtn.addEventListener('click', () => { logView.scrollTop = logView.scrollHeight; });
+
+async function pollLogs() {
+  if (logPaused || logBusy) return;
+  logBusy = true;
+  try {
+    const data = await getJSON(`/api/logs?since=${logCursor}&tail=${logCursor ? 1000 : 300}`);
+    logErr.hidden = !data.errors.length; logErr.textContent = data.errors.join(' · ');
+    const stick = atBottom(), frag = document.createDocumentFragment();
+    for (const ln of data.lines) {
+      if (!(ln.c in colorOf)) { colorOf[ln.c] = COLORS[colorN++ % COLORS.length]; addFilterChip(ln.c); }
+      const el = document.createElement('div'); el.className = 'ln'; el.dataset.c = ln.c;
+      if (ERR_RE.test(ln.t)) el.classList.add('err'); else if (WARN_RE.test(ln.t)) el.classList.add('warn');
+      const c = document.createElement('span'); c.className = 'c'; c.style.color = colorOf[ln.c]; c.textContent = ln.c;
+      const ts = document.createElement('span'); ts.className = 'ts'; ts.textContent = tsFmt.format(new Date(ln.ns / 1e6));
+      el.append(c, ts, document.createTextNode(ln.t)); applyFilter(el); frag.appendChild(el);
+    }
+    logView.appendChild(frag);
+    while (logView.childElementCount > MAX_LINES) logView.firstElementChild.remove();
+    if (stick) logView.scrollTop = logView.scrollHeight;
+    jumpBtn.hidden = atBottom();
+    logCursor = data.cursor;
+  } catch (e) {
+    logErr.hidden = false; logErr.textContent = 'Can\'t load logs: ' + e.message;
+  } finally { logBusy = false; }
+}
+function startLogs() { if (!logTimer) { pollLogs(); logTimer = setInterval(pollLogs, 2000); } }
+function stopLogs() { clearInterval(logTimer); logTimer = null; }
+
+// ------------------------------------------------------------------ admin
+const ctrBox = document.getElementById('containers'), adminErr = document.getElementById('admin-error');
+let adminTimer = null;
+
+function led(c) {
+  if (c.restarting || c.health === 'starting') return 'warn';
+  if (c.state !== 'running' || c.health === 'unhealthy') return 'bad';
+  return 'ok';
+}
+async function loadContainers() {
+  try {
+    const list = await getJSON('/api/containers');
+    adminErr.hidden = true;
+    ctrBox.innerHTML = '';
+    for (const c of list) {
+      const row = document.createElement('div'); row.className = 'ctr';
+      const l = document.createElement('i'); l.className = 'led ' + led(c);
+      const info = document.createElement('div'); info.className = 'info';
+      const n = document.createElement('div'); n.className = 'name'; n.textContent = c.service;
+      const st = document.createElement('div'); st.className = 'st';
+      st.textContent = c.restarting ? 'restarting…' : c.status;
+      info.append(n, st);
+      const b = document.createElement('button'); b.className = 'btn small'; b.textContent = 'Restart';
+      b.disabled = c.restarting; b.dataset.service = c.service;
+      row.append(l, info, b); ctrBox.appendChild(row);
+    }
+  } catch (e) { adminErr.hidden = false; adminErr.textContent = 'Can\'t load containers: ' + e.message; }
+}
+function startAdmin() { if (!adminTimer) { loadContainers(); adminTimer = setInterval(loadContainers, 3000); } }
+function stopAdmin() { clearInterval(adminTimer); adminTimer = null; }
+
+async function waitForDashboard() {
+  toast('Dashboard restarting, reconnecting…');
+  await new Promise(r => setTimeout(r, 4000));
+  for (let i = 0; i < 60; i++) {
+    try { const r = await fetch('/api/containers', {credentials: 'same-origin'}); if (r.ok) { location.reload(); return; } } catch (e) {}
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  toast('Dashboard did not come back', true);
+}
+
+ctrBox.addEventListener('click', async ev => {
+  const b = ev.target.closest('button[data-service]'); if (!b) return;
+  const svc = b.dataset.service;
+  if (!confirm(`Restart ${svc}?`)) return;
+  b.disabled = true;
+  try {
+    await postJSON(`/api/containers/${encodeURIComponent(svc)}/restart`);
+    if (svc === 'web-ui') return waitForDashboard();
+    toast(`Restarting ${svc}`); loadContainers();
+  } catch (e) { toast('Failed: ' + e.message, true); b.disabled = false; }
+});
+document.getElementById('restart-all').addEventListener('click', async ev => {
+  if (!confirm('Restart every container in the stack?')) return;
+  ev.target.disabled = true;
+  try { await postJSON('/api/restart-all'); waitForDashboard(); }
+  catch (e) { toast('Failed: ' + e.message, true); ev.target.disabled = false; }
+});
+
+showTab();
 """
 
 
@@ -659,6 +1081,12 @@ def dashboard():
     <span class="grow"></span>
     <span class="status {status_cls}"><i></i>rspamd · <span id="updated">now</span></span>
   </header>
+  <nav class="tabs" role="tablist">
+    <a href="#overview" role="tab" data-tab="overview">Overview</a>
+    <a href="#logs" role="tab" data-tab="logs">Logs</a>
+    <a href="#admin" role="tab" data-tab="admin">Admin</a>
+  </nav>
+  <div class="tab" id="tab-overview" role="tabpanel">
   {summary_html(stats)}
   <div class="top">
     <section class="card"><h2>Accounts</h2>{accounts_html(stats)}</section>
@@ -673,6 +1101,37 @@ def dashboard():
     senders don't get through. Exact address or exact domain; subdomains are not included.</p>
     <div id="lists">{lists_html(lists)}</div></section>
   <section class="card"><h2>Last 20 Bayes trainings</h2><div class="list wide">{trainings}</div></section>
+  </div>
+
+  <div class="tab" id="tab-logs" role="tabpanel" hidden>
+    <section class="card logs-card">
+      <div class="logbar">
+        <div class="chips" id="log-filter"><button class="fchip on" data-c="">All</button></div>
+        <span class="grow"></span>
+        <label class="toggle"><input type="checkbox" id="log-errors"> Errors only</label>
+        <button class="btn small" id="log-pause">Pause</button>
+      </div>
+      <div id="log-error" class="error small" hidden></div>
+      <div id="log-view" class="logview" aria-live="off"></div>
+      <button class="btn small jump" id="log-jump" hidden>↓ Latest</button>
+    </section>
+  </div>
+
+  <div class="tab" id="tab-admin" role="tabpanel" hidden>
+    <section class="card">
+      <h2>Containers</h2>
+      <p class="muted small">Restart stops and starts a container with its current config and image.
+      After changing docker-compose.yml or code, rebuild on the server instead (<code>docker compose up -d --build</code>).</p>
+      <div id="admin-error" class="error small" hidden></div>
+      <div id="containers" class="containers"><p class="empty">Loading…</p></div>
+    </section>
+    <section class="card">
+      <h2>Whole stack</h2>
+      <p class="muted small">Restarts every container: unbound, redis and rspamd first, then the agents,
+      the dashboard last. The page reconnects on its own.</p>
+      <button class="btn danger" id="restart-all">Restart all</button>
+    </section>
+  </div>
 </main>
 <dialog id="sheet" class="sheet" aria-label="Sender actions">
   <div class="grab"></div>
