@@ -13,6 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+import ipaddress
 from email.utils import parseaddr
 from html import escape
 
@@ -28,6 +29,7 @@ DASHBOARD_USER = os.getenv("DASHBOARD_USER", "admin")
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 LISTS_DIR = os.getenv("LISTS_DIR", "/lists")
 DOCKER_API_URL = os.getenv("DOCKER_API_URL", "")
+GEOIP_DB = os.getenv("GEOIP_DB", "/app/geoip/dbip-country-lite.mmdb")
 
 app = FastAPI(title="Mail Filter Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -409,6 +411,46 @@ def api_restart_all():
     return {"restarting": order}
 
 
+# --------------------------------------------------------------------------- GeoIP
+# Local DB-IP country database baked into the image: no IP leaves the server.
+
+_geo_reader = None
+_geo_loaded = False
+
+
+def _geo():
+    global _geo_reader, _geo_loaded
+    if not _geo_loaded:
+        _geo_loaded = True
+        try:
+            import maxminddb
+            _geo_reader = maxminddb.open_database(GEOIP_DB)
+        except Exception:  # noqa: BLE001 - missing/broken DB just means no flags
+            _geo_reader = None
+    return _geo_reader
+
+
+def country_of(ip: str | None) -> tuple[str, str] | None:
+    """(ISO code, English name) for a public IP, or None."""
+    if not ip:
+        return None
+    try:
+        if not ipaddress.ip_address(ip).is_global:
+            return None
+        rec = _geo().get(ip) if _geo() else None
+    except (ValueError, TypeError):
+        return None
+    country = (rec or {}).get("country") or {}
+    code = country.get("iso_code")
+    if not code or len(code) != 2:
+        return None
+    return code.upper(), (country.get("names") or {}).get("en", code)
+
+
+def flag(code: str) -> str:
+    return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in code)
+
+
 # --------------------------------------------------------------------------- rendering
 
 VERDICT_CLASS = {"SPAM": "spam", "HAM": "ham", "GRAYZONE": "gray"}
@@ -535,6 +577,40 @@ def rspamd_html(rspamd: dict) -> tuple[str, str]:
     return "up", body
 
 
+DKIM_BADGE = {
+    "valid": ("ok", "DKIM ✓", "Valid DKIM signature"),
+    "invalid": ("bad", "DKIM ✗", "DKIM signature present but invalid"),
+    "error": ("warn", "DKIM ?", "DKIM signature could not be checked"),
+    "none": ("off", "No DKIM", "Message is not DKIM-signed"),
+}
+
+
+def origin_html(r) -> str:
+    """IP + country flag + ASN + DKIM line; empty for rows logged before this was recorded."""
+    keys = r.keys()
+    ip = r["ip"] if "ip" in keys else None
+    dkim = r["dkim"] if "dkim" in keys else None
+    if not ip and not dkim:
+        return ""
+    parts = []
+    if ip:
+        c = country_of(ip)
+        geo = (f"<span class='flag' title='{e(c[1])}' aria-label='{e(c[1])}'>{flag(c[0])}</span>"
+               f"<span class='cc'>{e(c[0])}</span>") if c else ""
+        asn = f"<span class='muted'>AS{e(r['asn'])}</span>" if r["asn"] else ""
+        parts.append(f"<span class='geo'>{geo}<span class='ip'>{e(ip)}</span>{asn}</span>")
+    if dkim in DKIM_BADGE:
+        cls, label, title = DKIM_BADGE[dkim]
+        detail = r["dkim_detail"] or ""
+        domains = ", ".join(sorted({d.rsplit(":", 1)[0] for d in detail.split(", ") if ":" in d}))
+        if dkim == "valid" and not r["dkim_aligned"]:
+            cls, title = "warn", "Valid DKIM signature, but from a different domain than the sender"
+        title += f" ({detail})" if detail else ""
+        dom = f" <span class='dom'>{e(domains)}</span>" if domains else ""
+        parts.append(f"<span class='dkim {cls}' title='{e(title)}'>{label}{dom}</span>")
+    return f"<div class='origin'>{''.join(parts)}</div>"
+
+
 def message_html(r) -> str:
     decision = r["decision"]
     cls = VERDICT_CLASS.get(decision, "gray")
@@ -562,6 +638,7 @@ def message_html(r) -> str:
       </div>
       <div class='subject'>{e(r['subject']) or "<span class='muted'>(no subject)</span>"}</div>
       <div class='muted small ellipsis'>{e(r['sender'])} → {e(r['account'])}</div>
+      {origin_html(r)}
       <details><summary>Symbols</summary><div class='chips'>{symbol_chips(r['symbols'])}</div></details>
     </article>"""
 
@@ -677,6 +754,19 @@ summary::-webkit-details-marker { display: none; }
 summary::before { content: "▸ "; } details[open] summary::before { content: "▾ "; }
 details .chips { margin-top: 6px; }
 
+.origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; font-size: 0.78rem; }
+.geo { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.geo .flag { font-size: 1.05rem; line-height: 1; }
+.geo .cc { font-weight: 600; }
+.geo .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; color: var(--text); overflow-wrap: anywhere; }
+.dkim { font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+.dkim .dom { font-weight: 400; opacity: .85; }
+.dkim.ok { color: var(--ham); border-color: rgba(52,211,153,.35); }
+.dkim.bad { color: var(--spam); border-color: rgba(255,90,95,.4); }
+.dkim.warn { color: var(--gray); border-color: rgba(251,191,36,.4); }
+.dkim.off { color: var(--muted); }
+.attrib { text-align: center; font-size: 0.72rem; color: #55555f; margin: 4px 0 0; }
+.attrib a { color: inherit; }
 .msg.menu { cursor: pointer; transition: background .15s; -webkit-tap-highlight-color: transparent; }
 .msg.menu:hover, .msg.menu:focus-visible { background: #1c1c22; outline: none; }
 .more { color: var(--muted); font-size: 1.1rem; line-height: 1; padding: 0 2px 0 4px; }
@@ -1047,8 +1137,13 @@ def dashboard():
         GROUP BY account, decision
         ORDER BY account, decision
     """)
-    rows = query("""
-        SELECT ts, account, subject, sender, score, decision, symbols, dry_run, moved
+    have = {c["name"] for c in query("PRAGMA table_info(logs)")}
+    extra = "".join(
+        f", {col}" if col in have else f", NULL AS {col}"
+        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned")
+    )
+    rows = query(f"""
+        SELECT ts, account, subject, sender, score, decision, symbols, dry_run, moved{extra}
         FROM logs
         ORDER BY id DESC
         LIMIT 50
@@ -1101,6 +1196,7 @@ def dashboard():
     senders don't get through. Exact address or exact domain; subdomains are not included.</p>
     <div id="lists">{lists_html(lists)}</div></section>
   <section class="card"><h2>Last 20 Bayes trainings</h2><div class="list wide">{trainings}</div></section>
+  <p class="attrib"><a href="https://db-ip.com" rel="noopener">IP Geolocation by DB-IP</a></p>
   </div>
 
   <div class="tab" id="tab-logs" role="tabpanel" hidden>

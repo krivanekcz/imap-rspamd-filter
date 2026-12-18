@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import os
 import re
+import sys
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -105,6 +106,10 @@ def init_db() -> None:
             conn.execute("ALTER TABLE logs ADD COLUMN msg_hash TEXT")
         if "moved" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN moved INTEGER NOT NULL DEFAULT 0")
+        # Message origin and authentication, shown in the dashboard.
+        for col in ("ip TEXT", "asn TEXT", "dkim TEXT", "dkim_detail TEXT", "dkim_aligned INTEGER"):
+            if col.split()[0] not in cols:
+                conn.execute(f"ALTER TABLE logs ADD COLUMN {col}")
         conn.execute("CREATE INDEX IF NOT EXISTS logs_account_uid ON logs (account, uidvalidity, uid)")
         conn.execute("CREATE INDEX IF NOT EXISTS logs_msg_hash ON logs (msg_hash)")
 
@@ -212,16 +217,18 @@ def _now() -> str:
 
 def log_to_db(
     uidvalidity: int, uid: int, msg: Message, msg_hash: str,
-    score: float, decision: str, top_symbols: list, moved: bool,
+    score: float, decision: str, top_symbols: list, moved: bool, origin: dict,
 ) -> None:
     sym_str = ", ".join(f"{k}:{v:.1f}" for k, v in top_symbols)
     with db() as conn:
         conn.execute(
             """INSERT INTO logs (ts, account, uid, sender, subject, score, decision, symbols,
-                                 dry_run, uidvalidity, msg_hash, moved)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 dry_run, uidvalidity, msg_hash, moved,
+                                 ip, asn, dkim, dkim_detail, dkim_aligned)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (_now(), ACCOUNT_NAME, str(uid), _decode_hdr(msg.get("From")), _decode_hdr(msg.get("Subject")),
-             score, decision, sym_str, int(DRY_RUN), uidvalidity, msg_hash, int(moved)),
+             score, decision, sym_str, int(DRY_RUN), uidvalidity, msg_hash, int(moved),
+             origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"]),
         )
 
 
@@ -283,6 +290,33 @@ def external_hop(msg: Message) -> tuple[str, str | None] | None:
     return None
 
 
+def message_origin(msg: Message, options: dict) -> dict:
+    """Sender IP, ASN and DKIM verdict for the dashboard.
+
+    DKIM_TRACE lists each signature as 'domain:R', R being + (valid),
+    - (invalid), ? (temporary error) or ~ (permanent error).
+    """
+    hop = external_hop(msg)
+    asn = next((o[4:] for o in options.get("ASN", []) if o.startswith("asn:")), None)
+    trace = [t for t in options.get("DKIM_TRACE", []) if ":" in t]
+    results = {t.rsplit(":", 1)[1] for t in trace}
+    if "+" in results:
+        dkim = "valid"
+    elif "-" in results:
+        dkim = "invalid"
+    elif results:
+        dkim = "error"
+    else:
+        dkim = "none"
+    return {
+        "ip": hop[0] if hop else None,
+        "asn": asn,
+        "dkim": dkim,
+        "dkim_detail": ", ".join(trace) or None,
+        "dkim_aligned": int("R_DKIM_ALIGNED" in options),
+    }
+
+
 def rspamd_headers(msg: Message) -> dict:
     headers = {}
     mail_from = parseaddr(msg.get("Return-Path", ""))[1]
@@ -310,10 +344,12 @@ def check_rspamd(raw_eml: bytes, msg: Message) -> dict:
         raise TransientError(f"rspamd check failed: {exc}") from exc
     data = resp.json()
     symbols = {k: v.get("score", 0.0) for k, v in data.get("symbols", {}).items()}
+    options = {k: v.get("options") or [] for k, v in data.get("symbols", {}).items()}
     return {
         "score": float(data.get("score", 0.0)),
         "action": data.get("action", "no action"),
         "symbols": symbols,
+        "options": options,
     }
 
 
@@ -474,7 +510,7 @@ def process_inbox(conn: imaplib.IMAP4) -> None:
                 moved = move_to_spam(conn, uid)
 
             log_to_db(uidvalidity, uid, msg, hashlib.sha256(raw_eml).hexdigest(),
-                      score, decision, top_symbols, moved)
+                      score, decision, top_symbols, moved, message_origin(msg, result["options"]))
         if baseline is None:
             save_state(IMAP_INBOX, uidvalidity, uid)
 
@@ -531,6 +567,43 @@ def run_cycle() -> None:
                 log.exception("%s failed", name)
 
 
+def backfill_origin() -> None:
+    """Fill IP/ASN/DKIM for logged inbox messages that predate those columns.
+
+    The inbox is opened read-only (EXAMINE) and messages are fetched with
+    BODY.PEEK, so nothing in the mailbox changes. Only the origin columns are
+    written; verdicts and scores stay as they were.
+    """
+    with imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT) as conn:
+        conn.login(IMAP_USER, IMAP_PASSWORD)
+        typ, data = conn.select(_q(IMAP_INBOX), readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"cannot open {IMAP_INBOX}: {data}")
+        uidvalidity = _resp_int(conn, "UIDVALIDITY")
+        with db() as dbc:
+            rows = dbc.execute(
+                """SELECT id, uid FROM logs WHERE account = ? AND uidvalidity = ?
+                   AND ip IS NULL AND dkim IS NULL ORDER BY id""",
+                (ACCOUNT_NAME, uidvalidity),
+            ).fetchall()
+        done = missing = 0
+        for row_id, uid in rows:
+            raw_eml = fetch(conn, int(uid))
+            if raw_eml is None:
+                missing += 1  # moved to spam or deleted since
+                continue
+            msg = message_from_bytes(raw_eml)
+            origin = message_origin(msg, check_rspamd(raw_eml, msg)["options"])
+            with db() as dbc:
+                dbc.execute(
+                    "UPDATE logs SET ip = ?, asn = ?, dkim = ?, dkim_detail = ?, dkim_aligned = ? WHERE id = ?",
+                    (origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"], row_id),
+                )
+            done += 1
+            log.info("Backfilled UID %s: ip=%s dkim=%s", uid, origin["ip"], origin["dkim"])
+    log.info("Backfill done: %d updated, %d no longer in %s", done, missing, IMAP_INBOX)
+
+
 def main() -> None:
     init_db()
     log.info(
@@ -550,4 +623,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--backfill-origin"]:
+        init_db()
+        backfill_origin()
+    else:
+        main()
