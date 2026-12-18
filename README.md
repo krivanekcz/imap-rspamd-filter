@@ -54,6 +54,21 @@ shows the decisions.
 
 5. `docker compose up -d --build`
 
+## Sender blacklist / whitelist
+
+Tap a message in the dashboard to put its sender's address or whole domain on
+the blacklist or whitelist; the "Sender lists" card shows and removes entries.
+The lists are rspamd map files in the `lists_data` volume, used by the multimap
+rules in `rspamd/local.d/multimap.conf`, and rspamd reloads them within about
+a minute. They only affect mail scored after the change.
+
+- Blacklist adds +20, so the message ends up as SPAM.
+- Whitelist adds -20, but only when the sender's domain passes DMARC or has an
+  aligned DKIM signature, so a forged From of a whitelisted sender is not let
+  through. Senders without DKIM/DMARC can't be whitelisted this way.
+- Matching uses the visible From header: exact address, or exact domain
+  (subdomains are not included).
+
 ## Agent settings
 
 | Variable | Default | Meaning |
