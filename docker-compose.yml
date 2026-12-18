@@ -29,9 +29,11 @@ services:
     depends_on:
       - redis
     ports:
-      - "11334:11334"
+      # Web UI / controller only on the host's loopback; use an SSH tunnel to reach it.
+      - "127.0.0.1:11334:11334"
     volumes:
       - ./rspamd/local.d:/etc/rspamd/local.d:ro
+      - ./rspamd/override.d:/etc/rspamd/override.d:ro
       - rspamd_data:/var/lib/rspamd
 
   agent-ucet1:
@@ -53,6 +55,8 @@ services:
       - rspamd
     ports:
       - "8000:8000"
+    env_file:
+      - .env.web
     volumes:
       - agent_data:/data
     environment:

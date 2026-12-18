@@ -1,0 +1,8 @@
+# Copy to worker-controller.inc (git-ignored) and replace the hashes.
+# Generate each hash with:
+#   docker compose run --rm rspamd rspamadm pw -p 'the-password'
+#
+# password        read-only (web-ui /stat)       -> RSPAMD_PASSWORD in .env.web
+# enable_password read-write (learning, admin)   -> RSPAMD_ENABLE_PASSWORD in .env.common
+password = "$2$REPLACE_WITH_READONLY_HASH";
+enable_password = "$2$REPLACE_WITH_ENABLE_HASH";
