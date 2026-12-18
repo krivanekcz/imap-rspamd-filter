@@ -81,6 +81,9 @@ def db() -> sqlite3.Connection:
 def init_db() -> None:
     with db() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
+        # Agents share this DB and start together: take the write lock before
+        # inspecting the schema, so two of them can't both run the same ALTER.
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,14 +145,18 @@ def get_state(folder: str) -> tuple[int, int] | None:
     return (row[0], row[1]) if row else None
 
 
+def _upsert_state(conn: sqlite3.Connection, folder: str, uidvalidity: int, last_uid: int) -> None:
+    conn.execute(
+        """INSERT INTO folder_state (account, folder, uidvalidity, last_uid) VALUES (?, ?, ?, ?)
+           ON CONFLICT (account, folder) DO UPDATE
+           SET uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid""",
+        (ACCOUNT_NAME, folder, uidvalidity, last_uid),
+    )
+
+
 def save_state(folder: str, uidvalidity: int, last_uid: int) -> None:
     with db() as conn:
-        conn.execute(
-            """INSERT INTO folder_state (account, folder, uidvalidity, last_uid) VALUES (?, ?, ?, ?)
-               ON CONFLICT (account, folder) DO UPDATE
-               SET uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid""",
-            (ACCOUNT_NAME, folder, uidvalidity, last_uid),
-        )
+        _upsert_state(conn, folder, uidvalidity, last_uid)
 
 
 def migrate_legacy_inbox_state(uidvalidity: int) -> None:
@@ -170,8 +177,9 @@ def migrate_legacy_inbox_state(uidvalidity: int) -> None:
                 "SELECT MAX(CAST(uid AS INTEGER)) FROM logs WHERE account = ? AND uidvalidity = ?",
                 (ACCOUNT_NAME, uidvalidity),
             ).fetchone()
+            # Same connection: a second one would wait on this transaction's lock.
+            _upsert_state(conn, IMAP_INBOX, uidvalidity, int(max_uid or 0))
             log.info("Migrated %d legacy log rows; continuing after UID %s", cur.rowcount, max_uid)
-            save_state(IMAP_INBOX, uidvalidity, int(max_uid or 0))
 
 
 def is_logged(uidvalidity: int, uid: int) -> bool:
