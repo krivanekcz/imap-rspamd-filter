@@ -1,1 +1,90 @@
 # imap-rspamd-filter
+
+Watches IMAP mailboxes, scores every new message with rspamd and moves spam
+to the spam folder. One agent container runs per mailbox; a small dashboard
+shows the decisions.
+
+| Service | Role |
+|---|---|
+| `agent-*` | Polls the inbox, sends new messages to rspamd, moves spam, optionally trains Bayes |
+| `rspamd` | Scoring; controller/web UI on `:11334`, password-protected |
+| `redis` | Bayes and rspamd state (valkey) |
+| `unbound` | Local resolver so RBL lookups aren't refused |
+| `web-ui` | Dashboard on `:8000`, HTTP basic auth |
+
+## Setup
+
+1. **rspamd passwords.** Generate two hashes and put them in
+   `rspamd/override.d/worker-controller.inc` (git-ignored; see the `.example`):
+
+   ```sh
+   docker compose run --rm rspamd rspamadm pw -p 'read-only-password'
+   docker compose run --rm rspamd rspamadm pw -p 'enable-password'
+   ```
+
+   Only connections from inside the rspamd container skip the password.
+   The rspamd web UI (`http://<host>:11334`) and the dashboard (`http://<host>:8000`)
+   are published on all host interfaces so they can be reached from the LAN.
+   Both are plain HTTP: keep the host off the public internet, or firewall these
+   ports to your LAN.
+
+2. **`.env.common`** (shared by all agents):
+
+   ```ini
+   IMAP_HOST=imap.example.org
+   IMAP_PORT=993
+   IMAP_INBOX_FOLDER=INBOX
+   IMAP_SPAM_FOLDER=Spam
+   POLL_INTERVAL=60
+   SPAM_THRESHOLD=8.0
+   HAM_THRESHOLD=2.0
+   DRY_RUN=true
+   RSPAMD_ENABLE_PASSWORD=enable-password   # needed for learning
+   ```
+
+3. **`.env.<account>`** per mailbox: `ACCOUNT_NAME`, `IMAP_USER`, `IMAP_PASSWORD`.
+
+4. **`.env.web`**:
+
+   ```ini
+   DASHBOARD_USER=admin
+   DASHBOARD_PASSWORD=...           # required, the dashboard refuses to serve without it
+   RSPAMD_PASSWORD=read-only-password
+   ```
+
+5. `docker compose up -d --build`
+
+## Agent settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DRY_RUN` | `true` | Score and log only, never move mail |
+| `SPAM_THRESHOLD` / `HAM_THRESHOLD` | `8.0` / `2.0` | Score ≥ spam threshold is moved; between the two is logged as GRAYZONE |
+| `INITIAL_SCAN_DAYS` | `1` | On first start, or when the server resets UIDVALIDITY, also check messages from this many days back |
+| `RSPAMD_PASS_IP` | `false` | Pass the sender's IP and HELO (from `Received` headers) to rspamd so SPF and IP blocklists work. See below |
+| `TRUSTED_RELAYS` | empty | Comma-separated CIDRs of your provider's own public relays, skipped when looking for the sender's IP |
+| `LEARN_ENABLED` | `false` | Train rspamd Bayes from folders |
+| `LEARN_SPAM_FOLDER` | `$IMAP_SPAM_FOLDER` | New messages here are learned as spam, except the ones this filter moved itself |
+| `LEARN_HAM_FOLDER` | empty | New messages here are learned as ham (e.g. a "NotSpam" folder for false positives) |
+
+The agent remembers the last processed UID per folder and UIDVALIDITY, so
+messages are checked even if they were already read on another device.
+
+### Sender IP (`RSPAMD_PASS_IP`)
+
+Over IMAP the real connecting IP is only known from `Received` headers. The
+agent takes the first one, reading from the top, whose sending IP is public
+and not in `TRUSTED_RELAYS`. If your provider passes mail through its own
+public-IP hops, list them in `TRUSTED_RELAYS` **before** enabling this.
+Otherwise rspamd sees the provider's relay as the sender and SPF fails on
+legitimate mail. Check a few messages' headers first.
+
+Envelope sender (`Return-Path`) and recipient (`Delivered-To`, `X-Original-To`
+or `IMAP_USER`) are always passed.
+
+### Bayes training
+
+rspamd's Bayes classifier needs about 200 spam and 200 ham messages before it
+contributes to scores. With `LEARN_ENABLED=true`, anything the user drags into
+the spam folder is learned as spam. Point `LEARN_HAM_FOLDER` at a folder where
+false positives get rescued to learn ham.

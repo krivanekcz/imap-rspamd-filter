@@ -1,0 +1,553 @@
+from __future__ import annotations
+
+import hashlib
+import imaplib
+import ipaddress
+import logging
+import os
+import re
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from email import message_from_bytes
+from email.header import decode_header
+from email.message import Message
+from email.utils import parseaddr
+
+import requests
+
+
+def _env_bool(name: str, default: str) -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+IMAP_HOST = os.environ["IMAP_HOST"]
+IMAP_PORT = int(os.getenv("IMAP_PORT", "993"))
+IMAP_USER = os.environ["IMAP_USER"]
+IMAP_PASSWORD = os.environ["IMAP_PASSWORD"]
+IMAP_INBOX = os.getenv("IMAP_INBOX_FOLDER", "INBOX")
+IMAP_SPAM = os.getenv("IMAP_SPAM_FOLDER", "Spam")
+ACCOUNT_NAME = os.getenv("ACCOUNT_NAME", IMAP_USER)
+
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "60"))
+SPAM_THRESHOLD = float(os.getenv("SPAM_THRESHOLD", "8.0"))
+HAM_THRESHOLD = float(os.getenv("HAM_THRESHOLD", "2.0"))
+DRY_RUN = _env_bool("DRY_RUN", "true")
+# On first start (or after a UIDVALIDITY change) also check messages this many
+# days old; older mail is left alone. Read/unread state does not matter.
+INITIAL_SCAN_DAYS = int(os.getenv("INITIAL_SCAN_DAYS", "1"))
+
+# Envelope data handed to rspamd. The connecting IP/HELO are taken from the
+# first Received header (top-down) whose sending IP is public and not listed
+# in TRUSTED_RELAYS. Only enable this once TRUSTED_RELAYS covers every public
+# hop inside your mail provider, otherwise SPF/RBL checks hit the wrong IP.
+RSPAMD_PASS_IP = _env_bool("RSPAMD_PASS_IP", "false")
+TRUSTED_RELAYS = [
+    ipaddress.ip_network(n.strip(), strict=False)
+    for n in os.getenv("TRUSTED_RELAYS", "").split(",")
+    if n.strip()
+]
+
+DB_PATH = os.getenv("DB_PATH", "/data/mail_filter.db")
+RSPAMD_CHECK_URL = os.getenv("RSPAMD_CHECK_URL", "http://rspamd:11333/checkv2")
+RSPAMD_CONTROLLER_URL = os.getenv("RSPAMD_CONTROLLER_URL", "http://rspamd:11334")
+RSPAMD_ENABLE_PASSWORD = os.getenv("RSPAMD_ENABLE_PASSWORD", "")
+
+# Bayes training from folders the user curates by hand.
+LEARN_ENABLED = _env_bool("LEARN_ENABLED", "false")
+LEARN_SPAM_FOLDER = os.getenv("LEARN_SPAM_FOLDER", IMAP_SPAM)
+LEARN_HAM_FOLDER = os.getenv("LEARN_HAM_FOLDER", "")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=f"%(asctime)s [{ACCOUNT_NAME}] [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("imap-agent")
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+class TransientError(Exception):
+    """Failure that should stop the current batch and be retried next cycle."""
+
+
+# --------------------------------------------------------------------------- DB
+
+
+def db() -> sqlite3.Connection:
+    return sqlite3.connect(DB_PATH, timeout=10)
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        # Agents share this DB and start together: take the write lock before
+        # inspecting the schema, so two of them can't both run the same ALTER.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                account TEXT NOT NULL,
+                uid TEXT NOT NULL,
+                sender TEXT,
+                subject TEXT,
+                score REAL NOT NULL,
+                decision TEXT NOT NULL,
+                symbols TEXT,
+                dry_run INTEGER NOT NULL
+            )
+        """)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(logs)")}
+        if "uidvalidity" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN uidvalidity INTEGER")
+        if "msg_hash" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN msg_hash TEXT")
+        if "moved" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN moved INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS logs_account_uid ON logs (account, uidvalidity, uid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS logs_msg_hash ON logs (msg_hash)")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS folder_state (
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL,
+                last_uid INTEGER NOT NULL,
+                PRIMARY KEY (account, folder)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS learned (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                sender TEXT,
+                subject TEXT,
+                result TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS learned_account_uid ON learned (account, folder, uidvalidity, uid)"
+        )
+
+
+def get_state(folder: str) -> tuple[int, int] | None:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT uidvalidity, last_uid FROM folder_state WHERE account = ? AND folder = ?",
+            (ACCOUNT_NAME, folder),
+        ).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def _upsert_state(conn: sqlite3.Connection, folder: str, uidvalidity: int, last_uid: int) -> None:
+    conn.execute(
+        """INSERT INTO folder_state (account, folder, uidvalidity, last_uid) VALUES (?, ?, ?, ?)
+           ON CONFLICT (account, folder) DO UPDATE
+           SET uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid""",
+        (ACCOUNT_NAME, folder, uidvalidity, last_uid),
+    )
+
+
+def save_state(folder: str, uidvalidity: int, last_uid: int) -> None:
+    with db() as conn:
+        _upsert_state(conn, folder, uidvalidity, last_uid)
+
+
+def migrate_legacy_inbox_state(uidvalidity: int) -> None:
+    """Adopt rows written before UIDVALIDITY was tracked.
+
+    Older versions logged bare UIDs. Assume they belong to the current
+    UIDVALIDITY and continue after the highest one instead of rescanning.
+    """
+    if get_state(IMAP_INBOX) is not None:
+        return
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE logs SET uidvalidity = ? WHERE account = ? AND uidvalidity IS NULL",
+            (uidvalidity, ACCOUNT_NAME),
+        )
+        if cur.rowcount:
+            (max_uid,) = conn.execute(
+                "SELECT MAX(CAST(uid AS INTEGER)) FROM logs WHERE account = ? AND uidvalidity = ?",
+                (ACCOUNT_NAME, uidvalidity),
+            ).fetchone()
+            # Same connection: a second one would wait on this transaction's lock.
+            _upsert_state(conn, IMAP_INBOX, uidvalidity, int(max_uid or 0))
+            log.info("Migrated %d legacy log rows; continuing after UID %s", cur.rowcount, max_uid)
+
+
+def is_logged(uidvalidity: int, uid: int) -> bool:
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM logs WHERE account = ? AND uidvalidity = ? AND uid = ? LIMIT 1",
+            (ACCOUNT_NAME, uidvalidity, str(uid)),
+        ).fetchone() is not None
+
+
+def is_learned(folder: str, uidvalidity: int, uid: int) -> bool:
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM learned WHERE account = ? AND folder = ? AND uidvalidity = ? AND uid = ? LIMIT 1",
+            (ACCOUNT_NAME, folder, uidvalidity, uid),
+        ).fetchone() is not None
+
+
+def moved_by_us(msg_hash: str) -> bool:
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM logs WHERE account = ? AND msg_hash = ? AND moved = 1 LIMIT 1",
+            (ACCOUNT_NAME, msg_hash),
+        ).fetchone() is not None
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log_to_db(
+    uidvalidity: int, uid: int, msg: Message, msg_hash: str,
+    score: float, decision: str, top_symbols: list, moved: bool,
+) -> None:
+    sym_str = ", ".join(f"{k}:{v:.1f}" for k, v in top_symbols)
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO logs (ts, account, uid, sender, subject, score, decision, symbols,
+                                 dry_run, uidvalidity, msg_hash, moved)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (_now(), ACCOUNT_NAME, str(uid), _decode_hdr(msg.get("From")), _decode_hdr(msg.get("Subject")),
+             score, decision, sym_str, int(DRY_RUN), uidvalidity, msg_hash, int(moved)),
+        )
+
+
+def log_learned(folder: str, uidvalidity: int, uid: int, kind: str, msg: Message, result: str) -> None:
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO learned (ts, account, folder, uidvalidity, uid, kind, sender, subject, result)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (_now(), ACCOUNT_NAME, folder, uidvalidity, uid, kind,
+             _decode_hdr(msg.get("From")), _decode_hdr(msg.get("Subject")), result),
+        )
+
+
+# ------------------------------------------------------------------- messages
+
+
+def _decode_hdr(val: str | None) -> str:
+    if not val:
+        return ""
+    out = []
+    for text, enc in decode_header(val):
+        if isinstance(text, bytes):
+            try:
+                out.append(text.decode(enc or "utf-8", errors="replace"))
+            except LookupError:
+                out.append(text.decode("utf-8", errors="replace"))
+        else:
+            out.append(text)
+    return "".join(out)
+
+
+_IP_RE = re.compile(r"\[(?:IPv6:)?([0-9A-Fa-f:.]+)\]")
+_HELO_RE = re.compile(r"\bhelo[= ]([^\s()\[\]]+)", re.I)
+_FROM_RE = re.compile(r"^from\s+([^\s()\[\]]+)", re.I)
+
+
+def _is_trusted(ip: ipaddress._BaseAddress) -> bool:
+    return not ip.is_global or any(ip in net for net in TRUSTED_RELAYS)
+
+
+def external_hop(msg: Message) -> tuple[str, str | None] | None:
+    """(IP, HELO) of the first untrusted hop, reading Received headers top-down."""
+    for hdr in msg.get_all("Received", []):
+        hdr = " ".join(str(hdr).split())
+        from_part = re.split(r"\s+by\s+", hdr, maxsplit=1, flags=re.I)[0]
+        if not from_part.lower().startswith("from "):
+            continue
+        ip = None
+        for m in _IP_RE.finditer(from_part):
+            try:
+                ip = ipaddress.ip_address(m.group(1))
+                break
+            except ValueError:
+                continue
+        if ip is None or _is_trusted(ip):
+            continue
+        helo = _HELO_RE.search(from_part) or _FROM_RE.search(from_part)
+        return str(ip), (helo.group(1) if helo else None)
+    return None
+
+
+def rspamd_headers(msg: Message) -> dict:
+    headers = {}
+    mail_from = parseaddr(msg.get("Return-Path", ""))[1]
+    if mail_from:
+        headers["From"] = mail_from
+    rcpt = parseaddr(msg.get("Delivered-To") or msg.get("X-Original-To") or "")[1]
+    if not rcpt and "@" in IMAP_USER:
+        rcpt = IMAP_USER
+    if rcpt:
+        headers["Rcpt"] = rcpt
+    if RSPAMD_PASS_IP:
+        hop = external_hop(msg)
+        if hop:
+            headers["IP"] = hop[0]
+            if hop[1]:
+                headers["Helo"] = hop[1]
+    return headers
+
+
+def check_rspamd(raw_eml: bytes, msg: Message) -> dict:
+    try:
+        resp = requests.post(RSPAMD_CHECK_URL, data=raw_eml, headers=rspamd_headers(msg), timeout=15)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise TransientError(f"rspamd check failed: {exc}") from exc
+    data = resp.json()
+    symbols = {k: v.get("score", 0.0) for k, v in data.get("symbols", {}).items()}
+    return {
+        "score": float(data.get("score", 0.0)),
+        "action": data.get("action", "no action"),
+        "symbols": symbols,
+    }
+
+
+def learn_rspamd(raw_eml: bytes, kind: str) -> str:
+    """Train Bayes. Returns a result string; raises TransientError to retry later."""
+    headers = {"Password": RSPAMD_ENABLE_PASSWORD} if RSPAMD_ENABLE_PASSWORD else {}
+    try:
+        resp = requests.post(f"{RSPAMD_CONTROLLER_URL}/learn{kind}", data=raw_eml, headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        raise TransientError(f"rspamd learn failed: {exc}") from exc
+    if resp.status_code == 200:
+        return "learned"
+    try:
+        err = resp.json().get("error", resp.text)
+    except ValueError:
+        err = resp.text
+    if resp.status_code == 208 or "already learned" in err.lower():
+        return "already learned"
+    if resp.status_code in (401, 403) or resp.status_code >= 500:
+        raise TransientError(f"rspamd learn returned {resp.status_code}: {err}")
+    # Other 4xx (e.g. message too short for Bayes): permanent, don't retry.
+    return f"skipped ({resp.status_code}: {err.strip()[:200]})"
+
+
+# ----------------------------------------------------------------------- IMAP
+
+
+def _q(folder: str) -> str:
+    """Quote a mailbox name for imaplib, which sends arguments verbatim."""
+    if folder.startswith('"'):
+        return folder
+    return '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _resp_int(conn: imaplib.IMAP4, code: str) -> int | None:
+    _, data = conn.response(code)
+    if data and data[0]:
+        try:
+            return int(data[-1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def select(conn: imaplib.IMAP4, folder: str) -> tuple[int, int]:
+    """Select a folder; return (UIDVALIDITY, UIDNEXT)."""
+    typ, data = conn.select(_q(folder))
+    if typ != "OK":
+        raise TransientError(f"cannot select {folder}: {data}")
+    uidvalidity = _resp_int(conn, "UIDVALIDITY")
+    uidnext = _resp_int(conn, "UIDNEXT")
+    if uidvalidity is None or uidnext is None:
+        typ, data = conn.status(_q(folder), "(UIDVALIDITY UIDNEXT)")
+        if typ != "OK" or not data or not data[0]:
+            raise TransientError(f"cannot read UIDVALIDITY/UIDNEXT of {folder}")
+        text = data[0].decode() if isinstance(data[0], bytes) else str(data[0])
+        uidvalidity = int(re.search(r"UIDVALIDITY (\d+)", text).group(1))
+        uidnext = int(re.search(r"UIDNEXT (\d+)", text).group(1))
+    return uidvalidity, uidnext
+
+
+def _search(conn: imaplib.IMAP4, *criteria: str) -> list[int]:
+    typ, data = conn.uid("SEARCH", None, *criteria)
+    if typ != "OK":
+        raise TransientError(f"SEARCH {criteria} failed: {data}")
+    return sorted(int(x) for x in (data[0] or b"").split())
+
+
+def pending_uids(conn: imaplib.IMAP4, folder: str, already_done) -> tuple[int, list[int], int | None]:
+    """Messages in `folder` not processed yet, oldest first.
+
+    Tracks the last processed UID per folder and UIDVALIDITY, so it does not
+    depend on the \\Seen flag. Returns (uidvalidity, uids, baseline): when
+    baseline is not None, the caller saves it as last_uid once every uid has
+    been handled (first scan of the folder).
+    """
+    uidvalidity, uidnext = select(conn, folder)
+    state = get_state(folder)
+
+    if state is not None and state[0] == uidvalidity:
+        last_uid = state[1]
+        uids = [u for u in _search(conn, "UID", f"{last_uid + 1}:*") if u > last_uid]
+        return uidvalidity, uids, None
+
+    if state is not None:
+        log.warning("%s: UIDVALIDITY changed (%s -> %s), rescanning", folder, state[0], uidvalidity)
+    since = datetime.now(timezone.utc) - timedelta(days=INITIAL_SCAN_DAYS)
+    since_str = f"{since.day:02d}-{_MONTHS[since.month - 1]}-{since.year}"
+    uids = [
+        u for u in _search(conn, "SINCE", since_str)
+        if u < uidnext and not already_done(uidvalidity, u)
+    ]
+    log.info("%s: initial scan of %d message(s) since %s", folder, len(uids), since_str)
+    return uidvalidity, uids, uidnext - 1
+
+
+def fetch(conn: imaplib.IMAP4, uid: int) -> bytes | None:
+    typ, data = conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
+    if typ != "OK":
+        raise TransientError(f"FETCH {uid} failed: {data}")
+    for part in data or []:
+        if isinstance(part, tuple) and len(part) > 1:
+            return part[1]
+    return None  # expunged meanwhile
+
+
+def move_to_spam(conn: imaplib.IMAP4, uid: int) -> bool:
+    """Move one message to the spam folder. Never expunges other messages."""
+    if DRY_RUN:
+        log.info("DRY_RUN: would move UID %d to %s", uid, IMAP_SPAM)
+        return False
+
+    caps = {c.upper() for c in conn.capabilities}
+    if "MOVE" in caps:
+        typ, data = conn.uid("MOVE", str(uid), _q(IMAP_SPAM))
+        if typ != "OK":
+            raise TransientError(f"MOVE {uid} to {IMAP_SPAM} failed: {data}")
+    else:
+        typ, data = conn.uid("COPY", str(uid), _q(IMAP_SPAM))
+        if typ != "OK":
+            raise TransientError(f"COPY {uid} to {IMAP_SPAM} failed: {data}")
+        conn.uid("STORE", str(uid), "+FLAGS.SILENT", "(\\Deleted)")
+        if "UIDPLUS" in caps:
+            conn.uid("EXPUNGE", str(uid))
+        else:
+            # Plain EXPUNGE would also purge anything else the user flagged
+            # \Deleted, so leave the copy flagged for the mail client to purge.
+            log.warning("Server lacks MOVE and UIDPLUS: UID %d copied and flagged \\Deleted, not expunged", uid)
+    log.info("Moved UID %d to %s", uid, IMAP_SPAM)
+    return True
+
+
+# -------------------------------------------------------------------- cycles
+
+
+def process_inbox(conn: imaplib.IMAP4) -> None:
+    uidvalidity, _ = select(conn, IMAP_INBOX)
+    migrate_legacy_inbox_state(uidvalidity)
+    uidvalidity, uids, baseline = pending_uids(conn, IMAP_INBOX, is_logged)
+
+    for uid in uids:
+        raw_eml = fetch(conn, uid)
+        if raw_eml is not None:
+            msg = message_from_bytes(raw_eml)
+            result = check_rspamd(raw_eml, msg)
+            score = result["score"]
+            top_symbols = sorted(result["symbols"].items(), key=lambda x: abs(x[1]), reverse=True)[:5]
+
+            moved = False
+            if score >= SPAM_THRESHOLD:
+                decision = "SPAM"
+            elif score <= HAM_THRESHOLD:
+                decision = "HAM"
+            else:
+                decision = "GRAYZONE"
+            log.info("UID %d -> %s (score=%.2f, symbols=%s)", uid, decision, score, top_symbols)
+            if decision == "SPAM":
+                moved = move_to_spam(conn, uid)
+
+            log_to_db(uidvalidity, uid, msg, hashlib.sha256(raw_eml).hexdigest(),
+                      score, decision, top_symbols, moved)
+        if baseline is None:
+            save_state(IMAP_INBOX, uidvalidity, uid)
+
+    if baseline is not None:
+        save_state(IMAP_INBOX, uidvalidity, baseline)
+
+
+def process_learn_folder(conn: imaplib.IMAP4, folder: str, kind: str) -> None:
+    def done(uidvalidity: int, uid: int) -> bool:
+        return is_learned(folder, uidvalidity, uid)
+
+    uidvalidity, uids, baseline = pending_uids(conn, folder, done)
+    for uid in uids:
+        raw_eml = fetch(conn, uid)
+        if raw_eml is not None:
+            msg = message_from_bytes(raw_eml)
+            if kind == "spam" and moved_by_us(hashlib.sha256(raw_eml).hexdigest()):
+                # Our own verdict: learning from it would only reinforce itself.
+                result = "skipped (moved by filter)"
+            else:
+                result = learn_rspamd(raw_eml, kind)
+                log.info("%s UID %d: learn %s -> %s", folder, uid, kind, result)
+            log_learned(folder, uidvalidity, uid, kind, msg, result)
+        if baseline is None:
+            save_state(folder, uidvalidity, uid)
+
+    if baseline is not None:
+        save_state(folder, uidvalidity, baseline)
+
+
+def run_cycle() -> None:
+    with imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT) as conn:
+        conn.login(IMAP_USER, IMAP_PASSWORD)
+        # Servers often advertise MOVE/UIDPLUS only after authentication.
+        typ, data = conn.capability()
+        if typ == "OK" and data and data[-1]:
+            conn.capabilities = tuple(data[-1].decode().upper().split())
+        tasks = [("inbox", lambda: process_inbox(conn))]
+        if LEARN_ENABLED:
+            if LEARN_SPAM_FOLDER:
+                tasks.append((f"learn spam from {LEARN_SPAM_FOLDER}",
+                              lambda: process_learn_folder(conn, LEARN_SPAM_FOLDER, "spam")))
+            if LEARN_HAM_FOLDER:
+                tasks.append((f"learn ham from {LEARN_HAM_FOLDER}",
+                              lambda: process_learn_folder(conn, LEARN_HAM_FOLDER, "ham")))
+        for name, task in tasks:
+            try:
+                task()
+            except TransientError as exc:
+                log.error("%s: %s (will retry)", name, exc)
+            except (imaplib.IMAP4.abort, OSError):
+                raise
+            except Exception:
+                log.exception("%s failed", name)
+
+
+def main() -> None:
+    init_db()
+    log.info(
+        "Started imap-agent (host=%s, inbox=%s, spam=%s, dry_run=%s, pass_ip=%s, learn=%s)",
+        IMAP_HOST, IMAP_INBOX, IMAP_SPAM, DRY_RUN, RSPAMD_PASS_IP,
+        f"spam:{LEARN_SPAM_FOLDER or '-'} ham:{LEARN_HAM_FOLDER or '-'}" if LEARN_ENABLED else "off",
+    )
+    if LEARN_ENABLED and not RSPAMD_ENABLE_PASSWORD:
+        log.warning("LEARN_ENABLED but RSPAMD_ENABLE_PASSWORD is empty: rspamd will refuse to learn")
+
+    while True:
+        try:
+            run_cycle()
+        except Exception as exc:
+            log.exception("Error in poll cycle: %s", exc)
+        time.sleep(POLL_INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

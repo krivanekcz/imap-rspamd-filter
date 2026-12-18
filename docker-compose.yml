@@ -1,0 +1,70 @@
+x-imap-agent: &imap-agent-base
+  build: ./agent
+  restart: unless-stopped
+  depends_on:
+    - rspamd
+  volumes:
+    - agent_data:/data
+  environment:
+    DB_PATH: /data/mail_filter.db
+    RSPAMD_CHECK_URL: http://rspamd:11333/checkv2
+    RSPAMD_CONTROLLER_URL: http://rspamd:11334
+
+services:
+  unbound:
+    image: mvance/unbound:latest
+    restart: unless-stopped
+    volumes:
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+  redis:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: valkey-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  rspamd:
+    image: rspamd/rspamd:latest
+    restart: unless-stopped
+    depends_on:
+      - redis
+    ports:
+      # Web UI / controller on all host interfaces (LAN access); password-protected,
+      # only connections from inside the container skip the password (secure_ip).
+      - "11334:11334"
+    volumes:
+      - ./rspamd/local.d:/etc/rspamd/local.d:ro
+      - ./rspamd/override.d:/etc/rspamd/override.d:ro
+      - rspamd_data:/var/lib/rspamd
+
+  agent-ucet1:
+    <<: *imap-agent-base
+    env_file:
+      - .env.common
+      - .env.ucet1
+
+  agent-ucet2:
+    <<: *imap-agent-base
+    env_file:
+      - .env.common
+      - .env.ucet2
+
+  web-ui:
+    build: ./web
+    restart: unless-stopped
+    depends_on:
+      - rspamd
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env.web
+    volumes:
+      - agent_data:/data
+    environment:
+      DB_PATH: /data/mail_filter.db
+      RSPAMD_STAT_URL: http://rspamd:11334/stat
+
+volumes:
+  redis_data:
+  rspamd_data:
+  agent_data:
