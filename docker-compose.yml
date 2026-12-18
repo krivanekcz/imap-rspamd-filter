@@ -29,8 +29,9 @@ services:
     depends_on:
       - redis
     ports:
-      # Web UI / controller only on the host's loopback; use an SSH tunnel to reach it.
-      - "127.0.0.1:11334:11334"
+      # Web UI / controller on all host interfaces (LAN access); password-protected,
+      # only connections from inside the container skip the password (secure_ip).
+      - "11334:11334"
     volumes:
       - ./rspamd/local.d:/etc/rspamd/local.d:ro
       - ./rspamd/override.d:/etc/rspamd/override.d:ro

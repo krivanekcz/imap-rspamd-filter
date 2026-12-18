@@ -7,7 +7,7 @@ shows the decisions.
 | Service | Role |
 |---|---|
 | `agent-*` | Polls the inbox, sends new messages to rspamd, moves spam, optionally trains Bayes |
-| `rspamd` | Scoring; controller/web UI on `127.0.0.1:11334` only |
+| `rspamd` | Scoring; controller/web UI on `:11334`, password-protected |
 | `redis` | Bayes and rspamd state (valkey) |
 | `unbound` | Local resolver so RBL lookups aren't refused |
 | `web-ui` | Dashboard on `:8000`, HTTP basic auth |
@@ -23,7 +23,10 @@ shows the decisions.
    ```
 
    Only connections from inside the rspamd container skip the password.
-   To use the rspamd web UI from elsewhere: `ssh -L 11334:127.0.0.1:11334 host`.
+   The rspamd web UI (`http://<host>:11334`) and the dashboard (`http://<host>:8000`)
+   are published on all host interfaces so they can be reached from the LAN.
+   Both are plain HTTP: keep the host off the public internet, or firewall these
+   ports to your LAN.
 
 2. **`.env.common`** (shared by all agents):
 
