@@ -36,6 +36,7 @@ services:
       - ./rspamd/local.d:/etc/rspamd/local.d:ro
       - ./rspamd/override.d:/etc/rspamd/override.d:ro
       - rspamd_data:/var/lib/rspamd
+      - lists_data:/etc/rspamd/lists:ro
 
   agent-ucet1:
     <<: *imap-agent-base
@@ -60,11 +61,14 @@ services:
       - .env.web
     volumes:
       - agent_data:/data
+      - lists_data:/lists
     environment:
       DB_PATH: /data/mail_filter.db
+      LISTS_DIR: /lists
       RSPAMD_STAT_URL: http://rspamd:11334/stat
 
 volumes:
   redis_data:
   rspamd_data:
   agent_data:
+  lists_data:
