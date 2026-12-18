@@ -50,11 +50,28 @@ services:
       - .env.common
       - .env.ucet2
 
+  # Read-only-ish Docker API for the dashboard's Logs and Admin tabs: only
+  # container list/inspect/logs and restart pass (see docker-proxy/haproxy.cfg).
+  docker-proxy:
+    image: haproxy:3.0-alpine
+    restart: unless-stopped
+    user: "0:0"   # needs the root-owned Docker socket
+    read_only: true
+    volumes:
+      - ./docker-proxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - docker_api
+
   web-ui:
     build: ./web
     restart: unless-stopped
     depends_on:
       - rspamd
+      - docker-proxy
+    networks:
+      - default
+      - docker_api
     ports:
       - "8000:8000"
     env_file:
@@ -65,6 +82,7 @@ services:
     environment:
       DB_PATH: /data/mail_filter.db
       LISTS_DIR: /lists
+      DOCKER_API_URL: http://docker-proxy:2375
       RSPAMD_STAT_URL: http://rspamd:11334/stat
 
 volumes:
@@ -72,3 +90,9 @@ volumes:
   rspamd_data:
   agent_data:
   lists_data:
+
+networks:
+  default:
+  # Only the dashboard can reach the Docker API proxy.
+  docker_api:
+    internal: true
