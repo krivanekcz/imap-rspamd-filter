@@ -70,6 +70,27 @@ a minute. They only affect mail scored after the change.
 - Matching uses the visible From header: exact address, or exact domain
   (subdomains are not included).
 
+## Message origin
+
+Each message in the dashboard shows where it came from and whether it was
+signed:
+
+- **IP and country**: the server that handed the message to your provider,
+  read from the provider's own `Received` header, with a flag from the free
+  DB-IP country database. The database is downloaded when the `web-ui` image is
+  built and looked up locally, so no IP leaves the server; rebuild the image
+  now and then to refresh it. `AS…` is the network (from rspamd).
+- **DKIM**: ✓ valid, ✗ invalid, ? couldn't be checked, or not signed, with the
+  signing domain. Amber ✓ means the signature is valid but from a different
+  domain than the sender's (common with mailing lists and bulk senders).
+
+Messages logged before this was added can be filled in afterwards; it reads
+the inbox read-only and only updates these fields:
+
+```sh
+docker compose exec agent-ucet1 python main.py --backfill-origin
+```
+
 ## Dashboard tabs
 
 - **Overview**: verdicts, rspamd stats, recent messages, sender lists.
