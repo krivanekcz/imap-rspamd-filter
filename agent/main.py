@@ -30,6 +30,7 @@ IMAP_INBOX = os.getenv("IMAP_INBOX_FOLDER", "INBOX")
 IMAP_SPAM = os.getenv("IMAP_SPAM_FOLDER", "Spam")
 ACCOUNT_NAME = os.getenv("ACCOUNT_NAME", IMAP_USER)
 
+MOVE_CHECK_INTERVAL = 3  # seconds between checks for dashboard move requests
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "60"))
 SPAM_THRESHOLD = float(os.getenv("SPAM_THRESHOLD", "8.0"))
 HAM_THRESHOLD = float(os.getenv("HAM_THRESHOLD", "2.0"))
@@ -110,6 +111,26 @@ def init_db() -> None:
         for col in ("ip TEXT", "asn TEXT", "dkim TEXT", "dkim_detail TEXT", "dkim_aligned INTEGER"):
             if col.split()[0] not in cols:
                 conn.execute(f"ALTER TABLE logs ADD COLUMN {col}")
+        # Where the message is now ('inbox' / 'spam') and its Message-ID, to find it again.
+        if "folder" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN folder TEXT")
+            conn.execute("UPDATE logs SET folder = CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END")
+        if "message_id" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN message_id TEXT")
+        # Moves the dashboard asks for; the agent of that account carries them out.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS move_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                account TEXT NOT NULL,
+                log_id INTEGER NOT NULL,
+                target TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT,
+                done_ts TEXT
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS move_requests_pending ON move_requests (account, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS logs_account_uid ON logs (account, uidvalidity, uid)")
         conn.execute("CREATE INDEX IF NOT EXISTS logs_msg_hash ON logs (msg_hash)")
 
@@ -203,6 +224,14 @@ def is_learned(folder: str, uidvalidity: int, uid: int) -> bool:
         ).fetchone() is not None
 
 
+def seen_before(msg_hash: str) -> bool:
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM logs WHERE account = ? AND msg_hash = ? LIMIT 1",
+            (ACCOUNT_NAME, msg_hash),
+        ).fetchone() is not None
+
+
 def moved_by_us(msg_hash: str) -> bool:
     with db() as conn:
         return conn.execute(
@@ -224,11 +253,12 @@ def log_to_db(
         conn.execute(
             """INSERT INTO logs (ts, account, uid, sender, subject, score, decision, symbols,
                                  dry_run, uidvalidity, msg_hash, moved,
-                                 ip, asn, dkim, dkim_detail, dkim_aligned)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 ip, asn, dkim, dkim_detail, dkim_aligned, folder, message_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (_now(), ACCOUNT_NAME, str(uid), _decode_hdr(msg.get("From")), _decode_hdr(msg.get("Subject")),
              score, decision, sym_str, int(DRY_RUN), uidvalidity, msg_hash, int(moved),
-             origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"]),
+             origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"],
+             "spam" if moved else "inbox", (msg.get("Message-ID") or "").strip() or None),
         )
 
 
@@ -461,16 +491,21 @@ def move_to_spam(conn: imaplib.IMAP4, uid: int) -> bool:
     if DRY_RUN:
         log.info("DRY_RUN: would move UID %d to %s", uid, IMAP_SPAM)
         return False
+    move_message(conn, uid, IMAP_SPAM)
+    return True
 
+
+def move_message(conn: imaplib.IMAP4, uid: int, dest: str) -> None:
+    """Move one message of the selected folder to dest. Never expunges others."""
     caps = {c.upper() for c in conn.capabilities}
     if "MOVE" in caps:
-        typ, data = conn.uid("MOVE", str(uid), _q(IMAP_SPAM))
+        typ, data = conn.uid("MOVE", str(uid), _q(dest))
         if typ != "OK":
-            raise TransientError(f"MOVE {uid} to {IMAP_SPAM} failed: {data}")
+            raise TransientError(f"MOVE {uid} to {dest} failed: {data}")
     else:
-        typ, data = conn.uid("COPY", str(uid), _q(IMAP_SPAM))
+        typ, data = conn.uid("COPY", str(uid), _q(dest))
         if typ != "OK":
-            raise TransientError(f"COPY {uid} to {IMAP_SPAM} failed: {data}")
+            raise TransientError(f"COPY {uid} to {dest} failed: {data}")
         conn.uid("STORE", str(uid), "+FLAGS.SILENT", "(\\Deleted)")
         if "UIDPLUS" in caps:
             conn.uid("EXPUNGE", str(uid))
@@ -478,8 +513,139 @@ def move_to_spam(conn: imaplib.IMAP4, uid: int) -> bool:
             # Plain EXPUNGE would also purge anything else the user flagged
             # \Deleted, so leave the copy flagged for the mail client to purge.
             log.warning("Server lacks MOVE and UIDPLUS: UID %d copied and flagged \\Deleted, not expunged", uid)
-    log.info("Moved UID %d to %s", uid, IMAP_SPAM)
-    return True
+    log.info("Moved UID %d to %s", uid, dest)
+
+
+# -------------------------------------------------------------------- folders
+
+_LIST_RE = re.compile(r'^\((?P<flags>[^)]*)\) (?P<delim>"(?:[^"\\]|\\.)*"|NIL) (?P<name>.+)$')
+_spam_resolved = False
+
+
+def _unquote(name: str) -> str:
+    if len(name) >= 2 and name[0] == name[-1] == '"':
+        return re.sub(r'\\(.)', r'\1', name[1:-1])
+    return name
+
+
+def resolve_spam_folder(conn: imaplib.IMAP4) -> None:
+    """Make IMAP_SPAM name a folder that exists.
+
+    IMAP names are case-sensitive, so 'Spam' fails where the server has 'spam'.
+    Fall back to a case-insensitive match, then to the folder the server marks
+    as \\Junk, and say so in the log.
+    """
+    global IMAP_SPAM, LEARN_SPAM_FOLDER, _spam_resolved
+    if _spam_resolved:
+        return
+    typ, data = conn.list()
+    if typ != "OK":
+        return
+    folders = {}
+    for item in data or []:
+        m = _LIST_RE.match(item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item))
+        if m:
+            folders[_unquote(m.group("name"))] = m.group("flags").lower()
+    _spam_resolved = True
+    if IMAP_SPAM in folders:
+        return
+    match = next((n for n in folders if n.lower() == IMAP_SPAM.lower()), None) \
+        or next((n for n, f in folders.items() if "\\junk" in f), None)
+    if match:
+        log.warning("Spam folder %r does not exist; using %r (set IMAP_SPAM_FOLDER=%s)", IMAP_SPAM, match, match)
+        if LEARN_SPAM_FOLDER == IMAP_SPAM:
+            LEARN_SPAM_FOLDER = match
+        IMAP_SPAM = match
+    else:
+        log.error("Spam folder %r does not exist and the server marks no folder as Junk", IMAP_SPAM)
+
+
+def imap_login() -> imaplib.IMAP4:
+    conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+    conn.login(IMAP_USER, IMAP_PASSWORD)
+    # Servers often advertise MOVE/UIDPLUS only after authentication.
+    typ, data = conn.capability()
+    if typ == "OK" and data and data[-1]:
+        conn.capabilities = tuple(data[-1].decode().upper().split())
+    resolve_spam_folder(conn)
+    return conn
+
+
+# -------------------------------------------------------------------- dashboard moves
+
+
+def _folder_name(logical: str) -> str:
+    return IMAP_SPAM if logical == "spam" else IMAP_INBOX
+
+
+def _locate(conn: imaplib.IMAP4, uidvalidity: int, row: sqlite3.Row, in_inbox: bool) -> int | None:
+    """UID of the logged message in the selected folder, verified by content hash."""
+    candidates = []
+    if in_inbox and row["uidvalidity"] == uidvalidity and row["uid"]:
+        candidates.append(int(row["uid"]))
+    if row["message_id"]:
+        mid = row["message_id"].replace("\\", "\\\\").replace('"', '\\"')
+        typ, data = conn.uid("SEARCH", "HEADER", "Message-ID", f'"{mid}"')
+        if typ == "OK" and data and data[0]:
+            candidates += [int(u) for u in data[0].split()]
+    for uid in dict.fromkeys(candidates):
+        raw = fetch(conn, uid)
+        if raw is not None and (not row["msg_hash"] or hashlib.sha256(raw).hexdigest() == row["msg_hash"]):
+            return uid
+    return None
+
+
+def _do_move(conn: imaplib.IMAP4, row: sqlite3.Row) -> tuple[str, str]:
+    target, source = row["target"], row["folder"] or "inbox"
+    if source == target:
+        return "done", f"already in {_folder_name(target)}"
+    if DRY_RUN:
+        return "skipped", "DRY_RUN is on: not moved"
+    src, dst = _folder_name(source), _folder_name(target)
+    uidvalidity, _ = select(conn, src)
+    uid = _locate(conn, uidvalidity, row, source == "inbox")
+    if uid is None:
+        # Maybe it was already moved (by hand, or before a restart cut us off).
+        uidvalidity, _ = select(conn, dst)
+        if _locate(conn, uidvalidity, row, target == "inbox") is not None:
+            _set_folder(row["log_id"], target)
+            return "done", f"already in {dst}"
+        return "failed", f"message not found in {src}"
+    move_message(conn, uid, dst)
+    _set_folder(row["log_id"], target)
+    return "done", f"moved to {dst}"
+
+
+def _set_folder(log_id: int, folder: str) -> None:
+    with db() as dbc:
+        dbc.execute("UPDATE logs SET folder = ? WHERE id = ?", (folder, log_id))
+
+
+def process_move_requests() -> None:
+    with db() as dbc:
+        dbc.row_factory = sqlite3.Row
+        rows = dbc.execute(
+            """SELECT r.id, r.log_id, r.target, l.uid, l.uidvalidity, l.msg_hash, l.message_id, l.folder
+               FROM move_requests r JOIN logs l ON l.id = r.log_id
+               WHERE r.account = ? AND r.status = 'pending' ORDER BY r.id""",
+            (ACCOUNT_NAME,),
+        ).fetchall()
+    if not rows:
+        return
+    with imap_login() as conn:
+        for row in rows:
+            try:
+                status, result = _do_move(conn, row)
+            except (imaplib.IMAP4.abort, OSError):
+                raise  # connection trouble: leave it pending, retry shortly
+            except Exception as exc:  # noqa: BLE001 - report it to the dashboard
+                status, result = "failed", str(exc)
+            log.info("Dashboard move #%d (log %d -> %s): %s, %s", row["id"], row["log_id"], row["target"], status, result)
+            with db() as dbc:
+                dbc.execute(
+                    "UPDATE move_requests SET status = ?, result = ?, done_ts = ? WHERE id = ?",
+                    (status, result, _now(), row["id"]),
+                )
 
 
 # -------------------------------------------------------------------- cycles
@@ -492,7 +658,14 @@ def process_inbox(conn: imaplib.IMAP4) -> None:
 
     for uid in uids:
         raw_eml = fetch(conn, uid)
-        if raw_eml is not None:
+        if raw_eml is not None and seen_before(hashlib.sha256(raw_eml).hexdigest()):
+            # Back in the inbox after being checked once (restored from spam
+            # via the dashboard or by hand): don't judge it, or move it, again.
+            log.info("UID %d: already checked before, leaving it in %s", uid, IMAP_INBOX)
+            with db() as dbc:
+                dbc.execute("UPDATE logs SET folder = 'inbox' WHERE account = ? AND msg_hash = ?",
+                            (ACCOUNT_NAME, hashlib.sha256(raw_eml).hexdigest()))
+        elif raw_eml is not None:
             msg = message_from_bytes(raw_eml)
             result = check_rspamd(raw_eml, msg)
             score = result["score"]
@@ -542,12 +715,7 @@ def process_learn_folder(conn: imaplib.IMAP4, folder: str, kind: str) -> None:
 
 
 def run_cycle() -> None:
-    with imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT) as conn:
-        conn.login(IMAP_USER, IMAP_PASSWORD)
-        # Servers often advertise MOVE/UIDPLUS only after authentication.
-        typ, data = conn.capability()
-        if typ == "OK" and data and data[-1]:
-            conn.capabilities = tuple(data[-1].decode().upper().split())
+    with imap_login() as conn:
         tasks = [("inbox", lambda: process_inbox(conn))]
         if LEARN_ENABLED:
             if LEARN_SPAM_FOLDER:
@@ -574,8 +742,7 @@ def backfill_origin() -> None:
     BODY.PEEK, so nothing in the mailbox changes. Only the origin columns are
     written; verdicts and scores stay as they were.
     """
-    with imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT) as conn:
-        conn.login(IMAP_USER, IMAP_PASSWORD)
+    with imap_login() as conn:
         typ, data = conn.select(_q(IMAP_INBOX), readonly=True)
         if typ != "OK":
             raise RuntimeError(f"cannot open {IMAP_INBOX}: {data}")
@@ -619,7 +786,14 @@ def main() -> None:
             run_cycle()
         except Exception as exc:
             log.exception("Error in poll cycle: %s", exc)
-        time.sleep(POLL_INTERVAL)
+        # Between cycles, pick up moves requested from the dashboard quickly.
+        deadline = time.time() + POLL_INTERVAL
+        while time.time() < deadline:
+            try:
+                process_move_requests()
+            except Exception as exc:
+                log.error("Dashboard moves: %s (will retry)", exc)
+            time.sleep(MOVE_CHECK_INTERVAL)
 
 
 if __name__ == "__main__":
