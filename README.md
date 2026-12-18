@@ -127,6 +127,25 @@ internal network that only `web-ui` can reach, and the dashboard only touches
 containers of its own compose project. Anyone with the dashboard password can
 still read all logs and restart containers.
 
+## Tests
+
+```bash
+tests/run.sh                  # unit and API tests, in Docker (Python 3.12)
+tests/run.sh --integration    # also IMAP tests against a throwaway GreenMail server
+tests/run.sh -k threshold     # extra arguments go to pytest
+```
+
+- The agent is tested against an in-memory IMAP server (`tests/fake_imap.py`):
+  filtering, the dashboard's moves, bulk learning (including that the spam
+  folder stays read-only), and that a plain `EXPUNGE` never runs.
+- The dashboard is tested through FastAPI's test client: login, the CSRF
+  checks, sender lists, threshold, learning, the page, and the Docker
+  endpoints against a fake Docker API.
+- rspamd is replaced in every test, and no test touches a real mailbox.
+
+GitHub Actions runs everything, the integration tests included, on every
+push and pull request (`.github/workflows/tests.yml`).
+
 ## Agent settings
 
 | Variable | Default | Meaning |

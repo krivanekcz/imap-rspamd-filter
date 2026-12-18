@@ -1,0 +1,46 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    services:
+      greenmail:
+        image: greenmail/standalone:2.1.0
+        env:
+          GREENMAIL_OPTS: >-
+            -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0
+            -Dgreenmail.users=user:pass@test.local -Dgreenmail.verbose=false
+        ports:
+          - 3993:3993
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            agent/requirements.txt
+            web/requirements.txt
+            tests/requirements.txt
+      - run: pip install -r tests/requirements.txt
+      - name: Wait for GreenMail
+        run: |
+          python - <<'PY'
+          import imaplib, time
+          for _ in range(60):
+              try:
+                  imaplib.IMAP4_SSL("localhost", 3993).logout()
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("GreenMail did not start")
+          PY
+      - run: python -m pytest
+        env:
+          GREENMAIL_HOST: localhost
+          GREENMAIL_PORT: "3993"
