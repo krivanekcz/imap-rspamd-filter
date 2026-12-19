@@ -17,6 +17,8 @@ from email.utils import parseaddr
 
 import requests
 
+__version__ = "1.0.0"  # keep in step with web/app.py
+
 
 def _env_bool(name: str, default: str) -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
@@ -897,8 +899,8 @@ def backfill_origin() -> None:
 def main() -> None:
     init_db()
     log.info(
-        "Started imap-agent (host=%s, inbox=%s, spam=%s, dry_run=%s, pass_ip=%s, learn=%s)",
-        IMAP_HOST, IMAP_INBOX, IMAP_SPAM, DRY_RUN, RSPAMD_PASS_IP,
+        "Started imap-agent v%s (host=%s, inbox=%s, spam=%s, dry_run=%s, pass_ip=%s, learn=%s)",
+        __version__, IMAP_HOST, IMAP_INBOX, IMAP_SPAM, DRY_RUN, RSPAMD_PASS_IP,
         f"spam:{LEARN_SPAM_FOLDER or '-'} ham:{LEARN_HAM_FOLDER or '-'}" if LEARN_ENABLED else "off",
     )
     if LEARN_ENABLED and not RSPAMD_ENABLE_PASSWORD:

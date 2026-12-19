@@ -22,6 +22,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+__version__ = "1.0.0"  # keep in step with agent/main.py
+
 DB_PATH = os.getenv("DB_PATH", "/data/mail_filter.db")
 RSPAMD_STAT_URL = os.getenv("RSPAMD_STAT_URL", "http://rspamd:11334/stat")
 RSPAMD_PASSWORD = os.getenv("RSPAMD_PASSWORD", "")
@@ -31,7 +33,7 @@ LISTS_DIR = os.getenv("LISTS_DIR", "/lists")
 DOCKER_API_URL = os.getenv("DOCKER_API_URL", "")
 GEOIP_DB = os.getenv("GEOIP_DB", "/app/geoip/dbip-country-lite.mmdb")
 
-app = FastAPI(title="Mail Filter Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mail Filter Dashboard", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 class _QuietPolling(logging.Filter):
@@ -876,6 +878,7 @@ main { max-width: 1200px; margin: 0 auto; display: grid; gap: 14px; }
 header { display: flex; align-items: center; gap: 10px; padding: 4px 2px 6px; }
 header h1 { font-size: 1.3rem; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 header .grow { flex: 1; }
+header .ver { font-size: 0.75rem; font-weight: 500; color: var(--muted); letter-spacing: 0; }
 h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
      margin: 0 0 10px; font-weight: 600; }
 h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
@@ -1517,7 +1520,7 @@ def dashboard():
 <body>
 <main>
   <header>
-    <h1>Mail Filter</h1>
+    <h1>Mail Filter <span class="ver">v{__version__}</span></h1>
     <span class="grow"></span>
     <span class="status {status_cls}"><i></i>rspamd · <span id="updated">now</span></span>
   </header>
