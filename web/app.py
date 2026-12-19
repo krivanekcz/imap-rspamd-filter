@@ -12,7 +12,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import ipaddress
 from email.utils import parseaddr
 from html import escape
@@ -84,6 +85,75 @@ def query_args(sql: str, args: tuple) -> list:
             conn.close()
     except sqlite3.OperationalError:
         return []
+
+
+# --------------------------------------------------------------------------- periods
+
+PERIODS = {
+    "today": "Today",
+    "yesterday": "Y'day",
+    "week": "This week",
+    "lastweek": "Last week",
+    "month": "This month",
+    "lastmonth": "Last month",
+    "total": "Total",
+}
+
+
+def local_zone(name: str | None) -> ZoneInfo | timezone:
+    """The browser's time zone (sent as a cookie), else TZ, else UTC."""
+    for candidate in (name, os.getenv("TZ")):
+        if candidate:
+            try:
+                return ZoneInfo(candidate)
+            except (ValueError, KeyError, OSError):
+                pass
+    return timezone.utc
+
+
+def period_bounds(period: str, now: datetime) -> tuple[str | None, str | None]:
+    """[start, end) of a period in now's time zone, as stored UTC timestamps.
+
+    Weeks start on Monday. 'total' is unbounded: (None, None).
+    """
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month = day.replace(day=1)
+    prev_month = (month - timedelta(days=1)).replace(day=1)
+    week = day - timedelta(days=day.weekday())
+    start, end = {
+        "today": (day, None),
+        "yesterday": (day - timedelta(days=1), day),
+        "week": (week, None),
+        "lastweek": (week - timedelta(days=7), week),
+        "month": (month, None),
+        "lastmonth": (prev_month, month),
+    }.get(period, (None, None))
+
+    def utc(d: datetime | None) -> str | None:
+        # Local midnight -> UTC; fold/DST gaps are resolved by zoneinfo.
+        return d.replace(tzinfo=now.tzinfo).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if d else None
+    return utc(start), utc(end)
+
+
+def period_where(bounds: tuple[str | None, str | None]) -> tuple[str, tuple]:
+    start, end = bounds
+    conds, args = [], []
+    if start:
+        conds.append("ts >= ?")
+        args.append(start)
+    if end:
+        conds.append("ts < ?")
+        args.append(end)
+    return ("WHERE " + " AND ".join(conds)) if conds else "", tuple(args)
+
+
+def periods_html(current: str) -> str:
+    links = "".join(
+        f"<a class='fchip on' href='?period={key}#overview' aria-current='page'>{e(label)}</a>" if key == current
+        else f"<a class='fchip' href='?period={key}#overview'>{e(label)}</a>"
+        for key, label in PERIODS.items()
+    )
+    return f"<nav class='periods' aria-label='Time period'>{links}</nav>"
 
 
 def get_rspamd_stat():
@@ -1044,6 +1114,10 @@ code { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; font-size
 .fchip { font: inherit; font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; cursor: pointer;
          border: 1px solid var(--line); background: var(--card2); color: var(--muted); }
 .fchip.on { color: var(--text); border-color: var(--accent); }
+.periods { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 1px; }
+.periods::-webkit-scrollbar { display: none; }
+.periods .fchip { flex: none; text-decoration: none; font-size: 0.8rem; padding: 6px 12px; }
+h2 .count { text-transform: none; letter-spacing: 0; font-weight: 500; margin-left: 4px; }
 .toggle { font-size: 0.8rem; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
 .logview { background: #050506; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px;
   height: calc(100dvh - 230px); min-height: 300px; overflow: auto; overscroll-behavior: contain;
@@ -1259,6 +1333,19 @@ document.getElementById('lists').addEventListener('click', async ev => {
   if (!confirm(`Remove ${value} from the ${list}?`)) return;
   if (await api('/api/lists/remove', {list, kind, value})) toast(`Removed ${value} from ${list}`);
 });
+
+// ------------------------------------------------------------------ time zone
+// "Today" means the browser's day: tell the server our time zone, and reload
+// once if the page was computed for another one.
+(() => {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (!tz) return;
+  document.cookie = `tz=${encodeURIComponent(tz)}; path=/; max-age=31536000; SameSite=Lax`;
+  if (document.body.dataset.tz !== tz && !sessionStorage.getItem('tz-reloaded')) {
+    sessionStorage.setItem('tz-reloaded', '1');
+    location.reload();
+  }
+})();
 
 // ------------------------------------------------------------------ tabs
 const TABS = ['overview', 'logs', 'admin'];
@@ -1515,14 +1602,19 @@ showTab();
 
 
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])
-def dashboard():
-    stats = query("""
+def dashboard(request: Request, period: str = "today"):
+    if period not in PERIODS:
+        period = "today"
+    zone = local_zone(request.cookies.get("tz"))
+    where, args = period_where(period_bounds(period, datetime.now(zone)))
+    stats = query_args(f"""
         SELECT account, decision, SUM(dry_run = 0) AS live, SUM(dry_run = 1) AS dry,
                SUM(moved) AS moved, COUNT(*) AS cnt
         FROM logs
+        {where}
         GROUP BY account, decision
         ORDER BY account, decision
-    """)
+    """, args)
     have = {c["name"] for c in query("PRAGMA table_info(logs)")}
     extra = "".join(
         f", {col}" if col in have else f", NULL AS {col}"
@@ -1533,28 +1625,37 @@ def dashboard():
     tables = {t["name"] for t in query("SELECT name FROM sqlite_master WHERE type = 'table'")}
     pending = ("(SELECT target FROM move_requests m WHERE m.log_id = logs.id AND m.status = 'pending' "
                "ORDER BY m.id DESC LIMIT 1)") if "move_requests" in tables else "NULL"
-    rows = query(f"""
+    rows = query_args(f"""
         SELECT id, ts, account, subject, sender, score, decision, symbols, dry_run, moved{extra},
                {folder} AS folder, {pending} AS pending_move
         FROM logs
+        {where}
         ORDER BY id DESC
         LIMIT 50
-    """)
-    likely_ham = query("""
+    """, args)
+    and_ = f"{where} AND" if where else "WHERE"
+    likely_ham = query_args(f"""
         SELECT COUNT(*) AS n FROM logs
-        WHERE found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'
-    """)[0]["n"] if "found_in" in have else 0
-    rescued = query("SELECT COUNT(*) AS n FROM logs WHERE rescued = 1")[0]["n"] if "rescued" in have else 0
+        {and_} found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'
+    """, args)[0]["n"] if "found_in" in have else 0
+    rescued = query_args(f"SELECT COUNT(*) AS n FROM logs {and_} rescued = 1",
+                         args)[0]["n"] if "rescued" in have else 0
     lists = all_lists()
-    learned = query("""
+    learned = query_args(f"""
         SELECT ts, account, folder, kind, sender, subject, result
         FROM learned
+        {where}
         ORDER BY id DESC
         LIMIT 20
-    """)
+    """, args)
     status_cls, rspamd_body = rspamd_html(get_rspamd_stat())
-    messages = "".join(message_html(r) for r in rows) or "<p class='empty'>No messages yet</p>"
-    trainings = "".join(learned_html(r) for r in learned) or "<p class='empty'>Nothing learned yet</p>"
+    label = PERIODS[period].replace("Y'day", "Yesterday")
+    span = " yet" if period == "total" else " " + label.lower()
+    messages = "".join(message_html(r) for r in rows) or f"<p class='empty'>No messages{span}</p>"
+    trainings = "".join(learned_html(r) for r in learned) or f"<p class='empty'>Nothing learned{span}</p>"
+    checked = sum(r["cnt"] for r in stats)
+    shown = f"Latest {len(rows)} of {checked}" if checked > len(rows) else f"{checked}"
+    tz_name = getattr(zone, "key", "UTC")
 
     return f"""<!doctype html>
 <html lang="en">
@@ -1566,7 +1667,7 @@ def dashboard():
   <title>Mail Filter</title>
   <style>{CSS}</style>
 </head>
-<body>
+<body data-tz="{e(tz_name)}">
 <main>
   <header>
     <h1>Mail Filter <span class="ver">v{__version__}</span></h1>
@@ -1579,12 +1680,13 @@ def dashboard():
     <a href="#admin" role="tab" data-tab="admin">Admin</a>
   </nav>
   <div class="tab" id="tab-overview" role="tabpanel">
+  {periods_html(period)}
   {summary_html(stats, likely_ham, rescued)}
   <div class="top">
     <section class="card"><h2>Accounts</h2>{accounts_html(stats)}</section>
     <section class="card"><h2>rspamd</h2>{rspamd_body}</section>
   </div>
-  <section class="card"><h2>Last 50 messages</h2>
+  <section class="card"><h2>Messages · {e(label)} <span class="count">{shown}</span></h2>
     <p class="muted small">Tap a message to whitelist or blacklist its sender.</p>
     <div class="list wide">{messages}</div></section>
   <section class="card"><h2>Sender lists</h2>
@@ -1592,7 +1694,7 @@ def dashboard():
     whitelist −20 (ham). Whitelisting needs the sender's domain to pass DMARC or aligned DKIM, so forged
     senders don't get through. Exact address or exact domain; subdomains are not included.</p>
     <div id="lists">{lists_html(lists)}</div></section>
-  <section class="card"><h2>Last 20 Bayes trainings</h2><div class="list wide">{trainings}</div></section>
+  <section class="card"><h2>Bayes trainings · {e(label)}</h2><div class="list wide">{trainings}</div></section>
   <p class="attrib"><a href="https://db-ip.com" rel="noopener">IP Geolocation by DB-IP</a></p>
   </div>
 
