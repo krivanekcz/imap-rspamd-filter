@@ -5,6 +5,7 @@ import imaplib
 import ipaddress
 import logging
 import os
+import random
 import re
 import sys
 import sqlite3
@@ -16,6 +17,8 @@ from email.message import Message
 from email.utils import parseaddr
 
 import requests
+
+__version__ = "1.0.0"  # keep in step with web/app.py
 
 
 def _env_bool(name: str, default: str) -> bool:
@@ -80,9 +83,27 @@ def db() -> sqlite3.Connection:
     return sqlite3.connect(DB_PATH, timeout=10)
 
 
+def _enable_wal(conn: sqlite3.Connection, wait: float = 10.0) -> None:
+    """Switch the DB to WAL mode, waiting while another agent holds the write lock.
+
+    The switch needs an exclusive lock, and SQLite does not wait for it (no busy
+    timeout) when another connection holds the write lock, e.g. the other agent
+    migrating the schema at startup: it fails at once with "database is locked".
+    """
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05 + random.random() * 0.1)
+
+
 def init_db() -> None:
     with db() as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
+        _enable_wal(conn)
         # Agents share this DB and start together: take the write lock before
         # inspecting the schema, so two of them can't both run the same ALTER.
         conn.execute("BEGIN IMMEDIATE")
@@ -897,8 +918,8 @@ def backfill_origin() -> None:
 def main() -> None:
     init_db()
     log.info(
-        "Started imap-agent (host=%s, inbox=%s, spam=%s, dry_run=%s, pass_ip=%s, learn=%s)",
-        IMAP_HOST, IMAP_INBOX, IMAP_SPAM, DRY_RUN, RSPAMD_PASS_IP,
+        "Started imap-agent v%s (host=%s, inbox=%s, spam=%s, dry_run=%s, pass_ip=%s, learn=%s)",
+        __version__, IMAP_HOST, IMAP_INBOX, IMAP_SPAM, DRY_RUN, RSPAMD_PASS_IP,
         f"spam:{LEARN_SPAM_FOLDER or '-'} ham:{LEARN_HAM_FOLDER or '-'}" if LEARN_ENABLED else "off",
     )
     if LEARN_ENABLED and not RSPAMD_ENABLE_PASSWORD:

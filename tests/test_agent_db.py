@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 
 from conftest import ROOT
 
@@ -62,6 +63,25 @@ def test_concurrent_init_on_legacy_db(db_path):
     procs = [subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.PIPE) for _ in range(4)]
     errors = [p.communicate()[1].decode() for p in procs if p.wait() != 0]
     assert not errors, errors[0]
+    assert "folder" in columns(db_path, "logs")
+
+
+def test_init_waits_for_other_agents_write_lock(load_agent, db_path):
+    """Switching to WAL fails at once (no busy timeout) while another agent holds
+    the write lock mid-migration; init_db must wait for it instead of crashing."""
+    with sqlite3.connect(db_path) as c:
+        c.execute(LEGACY_LOGS)
+    other = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.5, other.rollback)
+    release.start()
+    try:
+        load_agent()
+    finally:
+        release.join()
+        other.close()
+    with sqlite3.connect(db_path) as c:
+        assert c.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     assert "folder" in columns(db_path, "logs")
 
 
