@@ -695,7 +695,7 @@ def tile(label: str, value, cls: str = "", sub: str = "") -> str:
     return f"<div class='tile {cls}'><div class='label'>{label}</div><div class='value'>{value}</div>{sub_html}</div>"
 
 
-def summary_html(stats: list, likely_ham: int = 0) -> str:
+def summary_html(stats: list, likely_ham: int = 0, rescued: int = 0) -> str:
     totals: dict[str, int] = {}
     for r in stats:
         totals[r["decision"]] = totals.get(r["decision"], 0) + r["cnt"]
@@ -706,8 +706,9 @@ def summary_html(stats: list, likely_ham: int = 0) -> str:
         tile("Checked", checked),
         tile("Spam", spam, "spam", f"{moved} moved"),
         tile("Grayzone", totals.get("GRAYZONE", 0), "gray"),
-        tile("Ham", totals.get("HAM", 0), "ham",
-             f"<span class='warn'>{likely_ham} in Spam folder</span>" if likely_ham else ""),
+        tile("Ham", totals.get("HAM", 0), "ham", " · ".join(
+            ([f"<span class='warn'>{likely_ham} in Spam folder</span>"] if likely_ham else [])
+            + ([f"{rescued} rescued"] if rescued else []))),
     ]) + "</section>"
 
 
@@ -820,7 +821,10 @@ def message_html(r) -> str:
             and found_in != "spam":
         tags.append("<span class='tag warn' title='Scored as spam but still in INBOX'>not moved</span>")
     if found_in == "spam":
-        if decision == "HAM" and r["folder"] == "spam":
+        if "rescued" in r.keys() and r["rescued"]:
+            tags.append("<span class='tag ok' title='Whitelisted sender: moved back from Spam "
+                        "automatically'>rescued</span>")
+        elif decision == "HAM" and r["folder"] == "spam":
             tags.append("<span class='tag warn' title='The mail provider put this in Spam, "
                         "but rspamd scores it as ham'>likely not spam</span>")
         else:
@@ -956,6 +960,7 @@ h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
 .score { font-weight: 700; font-variant-numeric: tabular-nums; }
 .tag { font-size: 0.7rem; color: var(--muted); border: 1px solid var(--line); padding: 1px 7px; border-radius: 999px; }
 .tag.warn { color: var(--gray); border-color: rgba(251,191,36,.4); }
+.tag.ok { color: var(--ham); border-color: rgba(52,211,153,.4); }
 details { margin-top: 6px; }
 summary { cursor: pointer; font-size: 0.78rem; color: var(--accent); list-style: none; padding: 2px 0; }
 summary::-webkit-details-marker { display: none; }
@@ -1521,7 +1526,7 @@ def dashboard():
     have = {c["name"] for c in query("PRAGMA table_info(logs)")}
     extra = "".join(
         f", {col}" if col in have else f", NULL AS {col}"
-        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in")
+        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued")
     )
     folder = "COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END)" if "folder" in have \
         else "CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END"
@@ -1539,6 +1544,7 @@ def dashboard():
         SELECT COUNT(*) AS n FROM logs
         WHERE found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'
     """)[0]["n"] if "found_in" in have else 0
+    rescued = query("SELECT COUNT(*) AS n FROM logs WHERE rescued = 1")[0]["n"] if "rescued" in have else 0
     lists = all_lists()
     learned = query("""
         SELECT ts, account, folder, kind, sender, subject, result
@@ -1573,7 +1579,7 @@ def dashboard():
     <a href="#admin" role="tab" data-tab="admin">Admin</a>
   </nav>
   <div class="tab" id="tab-overview" role="tabpanel">
-  {summary_html(stats, likely_ham)}
+  {summary_html(stats, likely_ham, rescued)}
   <div class="top">
     <section class="card"><h2>Accounts</h2>{accounts_html(stats)}</section>
     <section class="card"><h2>rspamd</h2>{rspamd_body}</section>

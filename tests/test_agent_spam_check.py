@@ -135,3 +135,60 @@ def test_spam_check_can_be_disabled(load_agent, imap, scorer, db_path):
     imap.add("spam", make_msg("Ignored"))
     agent.run_cycle()
     assert scores.calls == [] and ("spam", True) not in imap.selects
+
+
+# ------------------------------------------------------------------ whitelisted senders
+
+def rspamd_by_subject(agent, monkeypatch, verdicts):
+    """verdicts: {subject: (score, [extra symbols])}; records checked subjects."""
+    calls = []
+
+    def check(raw_eml, msg):
+        subject = agent._decode_hdr(msg.get("Subject"))
+        calls.append(subject)
+        score, syms = verdicts.get(subject, (0.0, []))
+        return {"score": score, "action": "no action",
+                "symbols": {"TEST_SCORE": score, **{s: -20.0 for s in syms}}, "options": {}}
+    monkeypatch.setattr(agent, "check_rspamd", check)
+    return calls
+
+
+def test_whitelisted_sender_is_rescued(agent, imap, monkeypatch, db_path):
+    calls = rspamd_by_subject(agent, monkeypatch, {
+        "From a friend": (-18.0, ["USER_WHITELIST_FROM"]),
+        "From their company": (-15.0, ["USER_WHITELIST_DOMAIN"]),
+        "Unknown but clean": (0.5, []),
+    })
+    for s in ("From a friend", "From their company", "Unknown but clean"):
+        imap.add("spam", make_msg(s))
+    agent.run_cycle()
+
+    assert sorted(imap.subjects("INBOX")) == ["From a friend", "From their company"]
+    assert imap.subjects("spam") == ["Unknown but clean"]      # only flagged, not moved
+    log = logs(db_path)
+    assert {s: (r["folder"], r["rescued"], r["moved"]) for s, r in log.items()} == {
+        "From a friend": ("inbox", 1, 0), "From their company": ("inbox", 1, 0),
+        "Unknown but clean": ("spam", 0, 0)}
+    assert imap.plain_expunges == 0
+    agent.run_cycle()                                           # in INBOX now: not judged again
+    assert len(calls) == 3
+
+
+def test_whitelisted_but_spammy_stays(agent, imap, monkeypatch, db_path):
+    rspamd_by_subject(agent, monkeypatch, {"Hijacked account": (9.0, ["USER_WHITELIST_FROM"])})
+    imap.add("spam", make_msg("Hijacked account"))
+    agent.run_cycle()
+    assert imap.subjects("spam") == ["Hijacked account"]
+    assert logs(db_path)["Hijacked account"]["rescued"] == 0
+    assert [w for w in imap.writes if w[0] == "spam"] == []    # never opened for writing
+
+
+def test_no_rescue_in_dry_run_or_when_disabled(load_agent, imap, monkeypatch, db_path):
+    for i, env in enumerate(({"DRY_RUN": "true"}, {"RESCUE_WHITELISTED": "false"})):
+        agent = load_agent(**env)
+        calls = rspamd_by_subject(agent, monkeypatch, {f"Friend {i}": (-18.0, ["USER_WHITELIST_FROM"])})
+        imap.add("spam", make_msg(f"Friend {i}"))
+        agent.run_cycle()
+        assert calls == [f"Friend {i}"], env                    # really checked
+        assert f"Friend {i}" in imap.subjects("spam"), env
+        assert [w for w in imap.writes if w[0] == "spam"] == [], env

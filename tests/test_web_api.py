@@ -274,3 +274,11 @@ def test_move_without_listing_needs_dashboard_header(web, db_path):
     _, client = web
     log_id = add_log(db_path, folder="spam")
     assert client.post("/api/moves", json={"log_id": log_id, "target": "inbox"}).status_code == 403
+
+
+def test_dashboard_shows_rescued(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Friend", decision="HAM", score=-18, folder="inbox", found_in="spam", rescued=1)
+    page = client.get("/").text
+    assert "rescued</span>" in page and "1 rescued" in page
+    assert "likely not spam</span>" not in page and "provider spam</span>" not in page
