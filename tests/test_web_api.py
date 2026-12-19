@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import stat
+from datetime import datetime, timezone
 
 import pytest
 
@@ -10,7 +11,7 @@ from conftest import DASH
 
 def add_log(db_path, subject="Hello", sender="Shop <News@Shop.Example>", account="test", folder="inbox",
             decision="HAM", score=1.0, moved=0, **extra):
-    cols = {"ts": "2026-12-18 10:00:00", "account": account, "uid": "1", "uidvalidity": 1, "sender": sender,
+    cols = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "account": account, "uid": "1", "uidvalidity": 1, "sender": sender,
             "subject": subject, "score": score, "decision": decision, "symbols": "TEST:1.0", "dry_run": 0,
             "moved": moved, "folder": folder, **extra}
     with sqlite3.connect(db_path) as c:
@@ -193,7 +194,7 @@ def test_learn_without_accounts(web):
 def test_dashboard_empty(web):
     _, client = web
     r = client.get("/")
-    assert r.status_code == 200 and "No messages yet" in r.text
+    assert r.status_code == 200 and "No messages today" in r.text
     assert 'id="tab-admin"' in r.text and 'id="thr"' in r.text and 'id="learn-btn"' in r.text
 
 
@@ -282,3 +283,79 @@ def test_dashboard_shows_rescued(web, db_path):
     page = client.get("/").text
     assert "rescued</span>" in page and "1 rescued" in page
     assert "likely not spam</span>" not in page and "provider spam</span>" not in page
+
+
+# ------------------------------------------------------------------ time periods
+
+PRAGUE = "Europe/Prague"
+
+
+def bounds(mod, period, now):
+    return mod.period_bounds(period, datetime.fromisoformat(now).replace(tzinfo=mod.ZoneInfo(PRAGUE)))
+
+
+def test_period_bounds(load_web):
+    mod, _ = load_web()
+    now = "2026-12-19 23:30:00"          # Saturday, CET (UTC+1)
+    assert bounds(mod, "today", now) == ("2026-12-18 23:00:00", None)
+    assert bounds(mod, "yesterday", now) == ("2026-12-17 23:00:00", "2026-12-18 23:00:00")
+    assert bounds(mod, "week", now) == ("2026-12-13 23:00:00", None)               # from Monday 14th
+    assert bounds(mod, "lastweek", now) == ("2026-12-06 23:00:00", "2026-12-13 23:00:00")
+    assert bounds(mod, "month", now) == ("2026-11-30 23:00:00", None)
+    assert bounds(mod, "lastmonth", now) == ("2026-10-31 23:00:00", "2026-11-30 23:00:00")
+    assert bounds(mod, "total", now) == (None, None)
+
+
+def test_period_bounds_edges(load_web):
+    mod, _ = load_web()
+    # January: last month is December of the year before.
+    assert bounds(mod, "lastmonth", "2027-01-05 12:00:00") == ("2026-11-30 23:00:00", "2026-12-31 23:00:00")
+    # Monday counts as this week; summer time (UTC+2) shifts midnight.
+    assert bounds(mod, "week", "2026-07-06 08:00:00") == ("2026-07-05 22:00:00", None)
+    # Across the switch to summer time: last month starts in CET, ends in CEST.
+    assert bounds(mod, "lastmonth", "2026-04-10 12:00:00") == ("2026-02-28 23:00:00", "2026-03-31 22:00:00")
+
+
+def test_local_zone(load_web):
+    mod, _ = load_web()
+    assert mod.local_zone(PRAGUE).key == PRAGUE
+    assert mod.local_zone("../../etc/passwd") == mod.timezone.utc     # rejected, falls back
+    assert mod.local_zone(None) == mod.timezone.utc
+
+
+def test_dashboard_period_filter(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Fresh", ts=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    add_log(db_path, subject="Ancient", ts="2020-01-01 10:00:00", decision="SPAM", score=12)
+
+    page = client.get("/").text                               # default: today
+    assert "Fresh" in page and "Ancient" not in page
+    assert "<a class='fchip on' href='?period=today#overview' aria-current='page'>Today</a>" in page
+    assert "Messages · Today" in page
+
+    page = client.get("/?period=total").text
+    assert "Fresh" in page and "Ancient" in page and "Messages · Total" in page
+
+    page = client.get("/?period=lastmonth").text
+    assert "Fresh" not in page and "Ancient" not in page and "No messages last month" in page
+
+    page = client.get("/?period=bogus").text                  # unknown: today
+    assert "Messages · Today" in page
+
+
+def test_dashboard_period_counts_tiles(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Now spam", decision="SPAM", score=12, moved=1, folder="spam")
+    add_log(db_path, subject="Old spam", decision="SPAM", score=12, moved=1, folder="spam", ts="2020-01-01 10:00:00")
+    today = client.get("/").text
+    total = client.get("/?period=total").text
+    assert "<div class='label'>Spam</div><div class='value'>1</div>" in today
+    assert "<div class='label'>Spam</div><div class='value'>2</div>" in total
+
+
+def test_dashboard_uses_browser_time_zone(web, db_path):
+    _, client = web
+    client.cookies.set("tz", PRAGUE)
+    assert f'data-tz="{PRAGUE}"' in client.get("/").text
+    client.cookies.set("tz", "Not/AZone")
+    assert 'data-tz="UTC"' in client.get("/").text
