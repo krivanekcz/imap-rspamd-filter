@@ -159,14 +159,19 @@ class ListEntry(BaseModel):
     log_id: int | None = None   # message the entry was added from, to move it too
 
 
-def request_move(log_id: int, lst: str) -> dict | None:
-    """Queue a move of the message to where the list says it belongs.
+class MoveRequest(BaseModel):
+    log_id: int
+    target: str
 
-    Blacklist -> spam, whitelist -> inbox. The account's agent does the move
-    (only it has the mailbox password). Returns the request, or None when the
-    message is already in the right folder.
+
+def request_move(log_id: int, target: str) -> dict | None:
+    """Queue a move of the message to target ('inbox' or 'spam').
+
+    The account's agent does the move (only it has the mailbox password).
+    Returns the request, or None when the message is already there.
     """
-    target = "spam" if lst == "blacklist" else "inbox"
+    if target not in ("inbox", "spam"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown folder")
     conn = get_conn()
     try:
         row = conn.execute(
@@ -240,8 +245,16 @@ def add_to_list(entry: ListEntry):
             _write_map(path, _read_map(path) + [value])
     except OSError as exc:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Can't write list: {exc}") from exc
-    move = request_move(entry.log_id, entry.list) if entry.log_id else None
+    # Blacklisting moves the message to spam, whitelisting back to the inbox.
+    target = "spam" if entry.list == "blacklist" else "inbox"
+    move = request_move(entry.log_id, target) if entry.log_id else None
     return {**all_lists(), "move": move}
+
+
+@app.post("/api/moves", dependencies=[Depends(require_auth), Depends(require_same_origin)])
+def move_message(req: MoveRequest):
+    """Move one message without listing its sender (e.g. a false positive)."""
+    return {"move": request_move(req.log_id, req.target)}
 
 
 @app.get("/api/moves/{move_id}", dependencies=[Depends(require_auth)])
@@ -682,7 +695,7 @@ def tile(label: str, value, cls: str = "", sub: str = "") -> str:
     return f"<div class='tile {cls}'><div class='label'>{label}</div><div class='value'>{value}</div>{sub_html}</div>"
 
 
-def summary_html(stats: list) -> str:
+def summary_html(stats: list, likely_ham: int = 0) -> str:
     totals: dict[str, int] = {}
     for r in stats:
         totals[r["decision"]] = totals.get(r["decision"], 0) + r["cnt"]
@@ -693,7 +706,8 @@ def summary_html(stats: list) -> str:
         tile("Checked", checked),
         tile("Spam", spam, "spam", f"{moved} moved"),
         tile("Grayzone", totals.get("GRAYZONE", 0), "gray"),
-        tile("Ham", totals.get("HAM", 0), "ham"),
+        tile("Ham", totals.get("HAM", 0), "ham",
+             f"<span class='warn'>{likely_ham} in Spam folder</span>" if likely_ham else ""),
     ]) + "</section>"
 
 
@@ -801,8 +815,16 @@ def message_html(r) -> str:
     tags = [folder_badge(r["folder"], r["pending_move"])]
     if r["dry_run"]:
         tags.append("<span class='tag'>dry run</span>")
-    if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"]:
+    found_in = r["found_in"] if "found_in" in r.keys() else None
+    if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"] \
+            and found_in != "spam":
         tags.append("<span class='tag warn' title='Scored as spam but still in INBOX'>not moved</span>")
+    if found_in == "spam":
+        if decision == "HAM" and r["folder"] == "spam":
+            tags.append("<span class='tag warn' title='The mail provider put this in Spam, "
+                        "but rspamd scores it as ham'>likely not spam</span>")
+        else:
+            tags.append("<span class='tag' title='Put in Spam by the mail provider'>provider spam</span>")
     addr, domain = sender_parts(r["sender"])
     menu = (
         f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
@@ -985,7 +1007,10 @@ dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
 .sheet button.act.white { color: var(--ham); } .sheet button.act.black { color: var(--spam); }
 .sheet button.act.on.white { background: rgba(52,211,153,.14); border-color: rgba(52,211,153,.4); }
 .sheet button.act.on.black { background: rgba(255,90,95,.14); border-color: rgba(255,90,95,.4); }
-.sheet button.act:disabled { opacity: .5; }
+.sheet button.act:disabled, .sheet button.move:disabled { opacity: .5; }
+.sheet button.move { display: block; width: 100%; font: inherit; font-size: 0.9rem; font-weight: 600; padding: 12px;
+  border-radius: 14px; border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
+.tile .sub .warn { color: var(--gray); }
 .sheet .cancel { display: block; width: 100%; margin-top: 16px; font: inherit; padding: 12px; border-radius: 14px;
   border: 0; background: var(--line); color: var(--text); cursor: pointer; }
 .toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%);
@@ -1103,7 +1128,9 @@ async function api(path, body) {
       headers: {'Content-Type': 'application/json', 'X-Dashboard': '1'}, body: JSON.stringify(body)});
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
-    const {move, ...rest} = data; lists = rest; renderLists(); return {move};
+    const {move, ...rest} = data;
+    if (rest.blacklist) { lists = rest; renderLists(); }
+    return {move};
   } catch (e) { toast('Failed: ' + e.message, true); return false; }
   finally { busy = false; }
 }
@@ -1115,6 +1142,9 @@ function renderSheet() {
   document.getElementById('sheet-hint').textContent = f === 'spam'
     ? 'This message is in Spam: whitelisting moves it back to INBOX.'
     : 'This message is in INBOX: blacklisting moves it to Spam.';
+  const mv = sheet.querySelector('button.move');
+  mv.textContent = f === 'spam' ? 'Move to INBOX' : 'Move to Spam';
+  mv.dataset.target = f === 'spam' ? 'inbox' : 'spam';
   for (const [kind, v] of [['address', addr], ['domain', domain]]) {
     const g = sheet.querySelector(`.group[data-kind="${kind}"]`);
     g.querySelector('.label b').textContent = v;
@@ -1173,6 +1203,15 @@ document.querySelectorAll('.msg.menu').forEach(card => {
 
 sheet.addEventListener('click', async ev => {
   if (ev.target === sheet || ev.target.closest('.cancel')) { sheet.close(); return; }  // backdrop / cancel
+  const mv = ev.target.closest('button.move');
+  if (mv) {
+    mv.disabled = true;
+    const res = await api('/api/moves', {log_id: current.logId, target: mv.dataset.target});
+    mv.disabled = false;
+    if (res && res.move) { sheet.close(); followMove(res.move, current.card); }
+    else if (res) toast('Already there');
+    return;
+  }
   const b = ev.target.closest('button.act'); if (!b) return;
   const kind = b.closest('.group').dataset.kind;
   const value = kind === 'address' ? current.addr : current.domain;
@@ -1482,7 +1521,7 @@ def dashboard():
     have = {c["name"] for c in query("PRAGMA table_info(logs)")}
     extra = "".join(
         f", {col}" if col in have else f", NULL AS {col}"
-        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned")
+        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in")
     )
     folder = "COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END)" if "folder" in have \
         else "CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END"
@@ -1496,6 +1535,10 @@ def dashboard():
         ORDER BY id DESC
         LIMIT 50
     """)
+    likely_ham = query("""
+        SELECT COUNT(*) AS n FROM logs
+        WHERE found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'
+    """)[0]["n"] if "found_in" in have else 0
     lists = all_lists()
     learned = query("""
         SELECT ts, account, folder, kind, sender, subject, result
@@ -1530,7 +1573,7 @@ def dashboard():
     <a href="#admin" role="tab" data-tab="admin">Admin</a>
   </nav>
   <div class="tab" id="tab-overview" role="tabpanel">
-  {summary_html(stats)}
+  {summary_html(stats, likely_ham)}
   <div class="top">
     <section class="card"><h2>Accounts</h2>{accounts_html(stats)}</section>
     <section class="card"><h2>rspamd</h2>{rspamd_body}</section>
@@ -1618,6 +1661,10 @@ def dashboard():
         <button class="act white" data-list="whitelist"></button>
         <button class="act black" data-list="blacklist"></button>
       </div>
+    </div>
+    <div class="group" data-kind="message">
+      <div class="label">This message only</div>
+      <button class="move"></button>
     </div>
     <p class="hint muted small" id="sheet-hint"></p>
     <button class="cancel">Close</button>

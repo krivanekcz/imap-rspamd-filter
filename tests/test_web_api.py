@@ -222,3 +222,55 @@ def test_dashboard_flags_spam_left_in_inbox(web, db_path):
     _, client = web
     add_log(db_path, subject="Stuck", decision="SPAM", score=9, moved=0, folder="inbox")
     assert "not moved" in client.get("/").text
+
+
+# ------------------------------------------------------------------ provider spam check
+
+def test_dashboard_flags_likely_ham_in_spam(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Order shipped", decision="HAM", score=0.5, folder="spam", found_in="spam")
+    add_log(db_path, subject="Pills", decision="SPAM", score=15, folder="spam", found_in="spam")
+    add_log(db_path, subject="Rescued", decision="HAM", score=0.5, folder="inbox", found_in="spam")
+    page = client.get("/").text
+    assert page.count("likely not spam</span>") == 1     # only the one still in spam
+    assert page.count("provider spam</span>") == 2
+    assert "1 in Spam folder" in page
+    assert "not moved</span>" not in page                 # provider spam is not ours to move
+
+
+def test_dashboard_no_likely_ham_count_when_none(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Normal")
+    assert "in Spam folder" not in client.get("/").text
+
+
+def test_move_without_listing(web, db_path):
+    _, client = web
+    log_id = add_log(db_path, subject="Invoice", decision="HAM", folder="spam", found_in="spam")
+    r = client.post("/api/moves", json={"log_id": log_id, "target": "inbox"}, headers=DASH)
+    assert r.status_code == 200
+    move = r.json()["move"]
+    assert move["target"] == "inbox"
+    assert db_rows(db_path, "SELECT log_id, target, status FROM move_requests") == [(log_id, "inbox", "pending")]
+    # Asking again reuses the pending request; a message already there needs none.
+    assert client.post("/api/moves", json={"log_id": log_id, "target": "inbox"}, headers=DASH).json()["move"]["id"] == move["id"]
+    assert client.post("/api/moves", json={"log_id": log_id, "target": "spam"}, headers=DASH).json() == {"move": None}
+    assert db_rows(db_path, "SELECT * FROM move_requests WHERE target = 'spam'") == []
+    # The sender lists are untouched.
+    assert all(not v for lst in client.get("/api/lists").json().values() for v in lst.values())
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"log_id": 999, "target": "inbox"}, 404),
+    ({"log_id": 1, "target": "trash"}, 400),
+])
+def test_move_without_listing_rejects(web, db_path, body, code):
+    _, client = web
+    add_log(db_path)
+    assert client.post("/api/moves", json=body, headers=DASH).status_code == code
+
+
+def test_move_without_listing_needs_dashboard_header(web, db_path):
+    _, client = web
+    log_id = add_log(db_path, folder="spam")
+    assert client.post("/api/moves", json={"log_id": log_id, "target": "inbox"}).status_code == 403

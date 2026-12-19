@@ -106,3 +106,22 @@ def test_bulk_learn_is_read_only(mailbox, live_agent, monkeypatch, db_path):
         assert c.execute("SELECT status, learned FROM learn_requests").fetchone() == ("done", 3)
     assert learned == ["spam"] * 3
     assert mailbox.unseen("spam") == 3
+
+
+def test_provider_spam_check_and_rescue(mailbox, live_agent, db_path):
+    agent, scores = live_agent
+    scores.update({"Order shipped": 0.5, "Cheap pills": 15.0})
+    mailbox.add("spam", make_msg("Order shipped"))
+    mailbox.add("spam", make_msg("Cheap pills"))
+    agent.run_cycle()
+    with sqlite3.connect(db_path) as c:
+        assert dict(c.execute("SELECT subject, decision FROM logs WHERE found_in = 'spam'").fetchall()) == {
+            "Order shipped": "HAM", "Cheap pills": "SPAM"}
+        c.execute("INSERT INTO move_requests (ts, account, log_id, target) "
+                  "SELECT 't', account, id, 'inbox' FROM logs WHERE subject = 'Order shipped'")
+    assert mailbox.unseen("spam") == 2                # checked read-only
+    agent.process_move_requests()
+    assert mailbox.subjects("INBOX") == ["Order shipped"]
+    assert mailbox.subjects("spam") == ["Cheap pills"]
+    agent.run_cycle()
+    assert sorted(scores.calls) == ["Cheap pills", "Order shipped"]   # nothing judged twice
