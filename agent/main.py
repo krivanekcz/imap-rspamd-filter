@@ -58,6 +58,16 @@ RSPAMD_CHECK_URL = os.getenv("RSPAMD_CHECK_URL", "http://rspamd:11333/checkv2")
 RSPAMD_CONTROLLER_URL = os.getenv("RSPAMD_CONTROLLER_URL", "http://rspamd:11334")
 RSPAMD_ENABLE_PASSWORD = os.getenv("RSPAMD_ENABLE_PASSWORD", "")
 
+# Also check what the mail provider put in the spam folder, read-only, to
+# flag messages rspamd scores as ham (likely false positives). Nothing moves.
+SPAM_CHECK_ENABLED = _env_bool("SPAM_CHECK_ENABLED", "true")
+# Move a message back to INBOX when its sender is on the dashboard whitelist.
+# rspamd only matches the whitelist for authenticated senders (DMARC or aligned
+# DKIM), so a forged From doesn't qualify; a score still at or above the spam
+# threshold keeps it in spam anyway.
+RESCUE_WHITELISTED = _env_bool("RESCUE_WHITELISTED", "true")
+WHITELIST_SYMBOLS = ("USER_WHITELIST_FROM", "USER_WHITELIST_DOMAIN")
+
 # Bayes training from folders the user curates by hand.
 LEARN_ENABLED = _env_bool("LEARN_ENABLED", "false")
 LEARN_SPAM_FOLDER = os.getenv("LEARN_SPAM_FOLDER", IMAP_SPAM)
@@ -138,6 +148,13 @@ def init_db() -> None:
             conn.execute("UPDATE logs SET folder = CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END")
         if "message_id" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN message_id TEXT")
+        # Folder the message was checked in: 'inbox', or 'spam' when the mail
+        # provider had already put it there. uid/uidvalidity belong to it.
+        if "found_in" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN found_in TEXT NOT NULL DEFAULT 'inbox'")
+        # Moved from spam back to INBOX by the filter (whitelisted sender).
+        if "rescued" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN rescued INTEGER NOT NULL DEFAULT 0")
         # Moves the dashboard asks for; the agent of that account carries them out.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS move_requests (
@@ -261,11 +278,11 @@ def migrate_legacy_inbox_state(uidvalidity: int) -> None:
             log.info("Migrated %d legacy log rows; continuing after UID %s", cur.rowcount, max_uid)
 
 
-def is_logged(uidvalidity: int, uid: int) -> bool:
+def is_logged(uidvalidity: int, uid: int, found_in: str = "inbox") -> bool:
     with db() as conn:
         return conn.execute(
-            "SELECT 1 FROM logs WHERE account = ? AND uidvalidity = ? AND uid = ? LIMIT 1",
-            (ACCOUNT_NAME, uidvalidity, str(uid)),
+            "SELECT 1 FROM logs WHERE account = ? AND found_in = ? AND uidvalidity = ? AND uid = ? LIMIT 1",
+            (ACCOUNT_NAME, found_in, uidvalidity, str(uid)),
         ).fetchone() is not None
 
 
@@ -281,6 +298,15 @@ def seen_before(msg_hash: str) -> bool:
     with db() as conn:
         return conn.execute(
             "SELECT 1 FROM logs WHERE account = ? AND msg_hash = ? LIMIT 1",
+            (ACCOUNT_NAME, msg_hash),
+        ).fetchone() is not None
+
+
+def likely_ham_in_spam(msg_hash: str) -> bool:
+    """Found in the spam folder but scored as ham: not to be learned as spam."""
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM logs WHERE account = ? AND msg_hash = ? AND found_in = 'spam' AND decision = 'HAM' LIMIT 1",
             (ACCOUNT_NAME, msg_hash),
         ).fetchone() is not None
 
@@ -319,18 +345,21 @@ def _now() -> str:
 def log_to_db(
     uidvalidity: int, uid: int, msg: Message, msg_hash: str,
     score: float, decision: str, top_symbols: list, moved: bool, origin: dict,
+    found_in: str = "inbox", rescued: bool = False,
 ) -> None:
     sym_str = ", ".join(f"{k}:{v:.1f}" for k, v in top_symbols)
     with db() as conn:
         conn.execute(
             """INSERT INTO logs (ts, account, uid, sender, subject, score, decision, symbols,
                                  dry_run, uidvalidity, msg_hash, moved,
-                                 ip, asn, dkim, dkim_detail, dkim_aligned, folder, message_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 ip, asn, dkim, dkim_detail, dkim_aligned, folder, message_id, found_in,
+                                 rescued)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (_now(), ACCOUNT_NAME, str(uid), _decode_hdr(msg.get("From")), _decode_hdr(msg.get("Subject")),
              score, decision, sym_str, int(DRY_RUN), uidvalidity, msg_hash, int(moved),
              origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"],
-             "spam" if moved else "inbox", (msg.get("Message-ID") or "").strip() or None),
+             "inbox" if rescued else "spam" if moved or found_in == "spam" else "inbox",
+             (msg.get("Message-ID") or "").strip() or None, found_in, int(rescued)),
         )
 
 
@@ -501,9 +530,9 @@ def _resp_int(conn: imaplib.IMAP4, code: str) -> int | None:
     return None
 
 
-def select(conn: imaplib.IMAP4, folder: str) -> tuple[int, int]:
-    """Select a folder; return (UIDVALIDITY, UIDNEXT)."""
-    typ, data = conn.select(_q(folder))
+def select(conn: imaplib.IMAP4, folder: str, readonly: bool = False) -> tuple[int, int]:
+    """Select (or, read-only, EXAMINE) a folder; return (UIDVALIDITY, UIDNEXT)."""
+    typ, data = conn.select(_q(folder), readonly=readonly)
     if typ != "OK":
         raise TransientError(f"cannot select {folder}: {data}")
     uidvalidity = _resp_int(conn, "UIDVALIDITY")
@@ -525,16 +554,18 @@ def _search(conn: imaplib.IMAP4, *criteria: str) -> list[int]:
     return sorted(int(x) for x in (data[0] or b"").split())
 
 
-def pending_uids(conn: imaplib.IMAP4, folder: str, already_done) -> tuple[int, list[int], int | None]:
+def pending_uids(conn: imaplib.IMAP4, folder: str, already_done, state_key: str | None = None,
+                 readonly: bool = False) -> tuple[int, list[int], int | None]:
     """Messages in `folder` not processed yet, oldest first.
 
     Tracks the last processed UID per folder and UIDVALIDITY, so it does not
     depend on the \\Seen flag. Returns (uidvalidity, uids, baseline): when
     baseline is not None, the caller saves it as last_uid once every uid has
-    been handled (first scan of the folder).
+    been handled (first scan of the folder). state_key names the saved state
+    when one folder is read by more than one task (default: the folder).
     """
-    uidvalidity, uidnext = select(conn, folder)
-    state = get_state(folder)
+    uidvalidity, uidnext = select(conn, folder, readonly)
+    state = get_state(state_key or folder)
 
     if state is not None and state[0] == uidvalidity:
         last_uid = state[1]
@@ -655,10 +686,10 @@ def _folder_name(logical: str) -> str:
     return IMAP_SPAM if logical == "spam" else IMAP_INBOX
 
 
-def _locate(conn: imaplib.IMAP4, uidvalidity: int, row: sqlite3.Row, in_inbox: bool) -> int | None:
-    """UID of the logged message in the selected folder, verified by content hash."""
+def _locate(conn: imaplib.IMAP4, uidvalidity: int, row: sqlite3.Row, folder: str) -> int | None:
+    """UID of the logged message in the selected folder ('inbox'/'spam'), verified by content hash."""
     candidates = []
-    if in_inbox and row["uidvalidity"] == uidvalidity and row["uid"]:
+    if folder == (row["found_in"] or "inbox") and row["uidvalidity"] == uidvalidity and row["uid"]:
         candidates.append(int(row["uid"]))
     if row["message_id"]:
         mid = row["message_id"].replace("\\", "\\\\").replace('"', '\\"')
@@ -680,11 +711,11 @@ def _do_move(conn: imaplib.IMAP4, row: sqlite3.Row) -> tuple[str, str]:
         return "skipped", "DRY_RUN is on: not moved"
     src, dst = _folder_name(source), _folder_name(target)
     uidvalidity, _ = select(conn, src)
-    uid = _locate(conn, uidvalidity, row, source == "inbox")
+    uid = _locate(conn, uidvalidity, row, source)
     if uid is None:
         # Maybe it was already moved (by hand, or before a restart cut us off).
         uidvalidity, _ = select(conn, dst)
-        if _locate(conn, uidvalidity, row, target == "inbox") is not None:
+        if _locate(conn, uidvalidity, row, target) is not None:
             _set_folder(row["log_id"], target)
             return "done", f"already in {dst}"
         return "failed", f"message not found in {src}"
@@ -702,7 +733,8 @@ def process_move_requests() -> None:
     with db() as dbc:
         dbc.row_factory = sqlite3.Row
         rows = dbc.execute(
-            """SELECT r.id, r.log_id, r.target, l.uid, l.uidvalidity, l.msg_hash, l.message_id, l.folder
+            """SELECT r.id, r.log_id, r.target, l.uid, l.uidvalidity, l.msg_hash, l.message_id, l.folder,
+                      l.found_in
                FROM move_requests r JOIN logs l ON l.id = r.log_id
                WHERE r.account = ? AND r.status = 'pending' ORDER BY r.id""",
             (ACCOUNT_NAME,),
@@ -758,8 +790,11 @@ def bulk_learn_spam(req_id: int) -> tuple[str, str]:
                     counts["skipped"] += 1
                 else:
                     msg = message_from_bytes(raw_eml)
-                    if moved_by_us(hashlib.sha256(raw_eml).hexdigest()):
+                    msg_hash = hashlib.sha256(raw_eml).hexdigest()
+                    if moved_by_us(msg_hash):
                         result = "skipped (moved by filter)"
+                    elif likely_ham_in_spam(msg_hash):
+                        result = "skipped (likely not spam)"
                     else:
                         try:
                             result = learn_rspamd(raw_eml, "spam")
@@ -799,6 +834,14 @@ def process_learn_requests() -> None:
 # -------------------------------------------------------------------- cycles
 
 
+def verdict(score: float, threshold: float) -> str:
+    if score >= threshold:
+        return "SPAM"
+    if score <= HAM_THRESHOLD:
+        return "HAM"
+    return "GRAYZONE"
+
+
 def process_inbox(conn: imaplib.IMAP4) -> None:
     uidvalidity, _ = select(conn, IMAP_INBOX)
     migrate_legacy_inbox_state(uidvalidity)
@@ -821,12 +864,7 @@ def process_inbox(conn: imaplib.IMAP4) -> None:
             top_symbols = sorted(result["symbols"].items(), key=lambda x: abs(x[1]), reverse=True)[:5]
 
             moved = False
-            if score >= threshold:
-                decision = "SPAM"
-            elif score <= HAM_THRESHOLD:
-                decision = "HAM"
-            else:
-                decision = "GRAYZONE"
+            decision = verdict(score, threshold)
             log.info("UID %d -> %s (score=%.2f, symbols=%s)", uid, decision, score, top_symbols)
             if decision == "SPAM":
                 moved = move_to_spam(conn, uid)
@@ -840,6 +878,64 @@ def process_inbox(conn: imaplib.IMAP4) -> None:
         save_state(IMAP_INBOX, uidvalidity, baseline)
 
 
+def process_spam_folder(conn: imaplib.IMAP4) -> None:
+    """Score what the mail provider put in the spam folder; flag likely ham.
+
+    Read-only (EXAMINE, BODY.PEEK) unless a whitelisted sender's message is
+    moved back to INBOX: only then is the folder opened for writing. Messages
+    checked before (moved here by this filter, from the dashboard or by hand)
+    are not judged again. Its state is kept apart from Bayes learning, which
+    may read the same folder.
+    """
+    def done(uidvalidity: int, uid: int) -> bool:
+        return is_logged(uidvalidity, uid, "spam")
+
+    state_key = f"check:{IMAP_SPAM}"
+    uidvalidity, uids, baseline = pending_uids(conn, IMAP_SPAM, done, state_key=state_key, readonly=True)
+    threshold = spam_threshold()
+    writable = False
+    for uid in uids:
+        raw_eml = fetch(conn, uid)
+        if raw_eml is not None:
+            msg_hash = hashlib.sha256(raw_eml).hexdigest()
+            if seen_before(msg_hash):
+                with db() as dbc:
+                    dbc.execute("UPDATE logs SET folder = 'spam' WHERE account = ? AND msg_hash = ?",
+                                (ACCOUNT_NAME, msg_hash))
+            else:
+                msg = message_from_bytes(raw_eml)
+                result = check_rspamd(raw_eml, msg)
+                score = result["score"]
+                top_symbols = sorted(result["symbols"].items(), key=lambda x: abs(x[1]), reverse=True)[:5]
+                decision = verdict(score, threshold)
+                whitelisted = [s for s in WHITELIST_SYMBOLS if s in result["symbols"]]
+                rescued = False
+                if RESCUE_WHITELISTED and whitelisted and decision != "SPAM":
+                    if DRY_RUN:
+                        log.info("DRY_RUN: would move %s UID %d back to %s (%s)",
+                                 IMAP_SPAM, uid, IMAP_INBOX, whitelisted[0])
+                    else:
+                        if not writable:
+                            select(conn, IMAP_SPAM)    # read-write, just for moving
+                            writable = True
+                        move_message(conn, uid, IMAP_INBOX)
+                        rescued = True
+                        log.info("%s UID %d: whitelisted sender (%s, score=%.2f), moved back to %s",
+                                 IMAP_SPAM, uid, whitelisted[0], score, IMAP_INBOX)
+                if not rescued and decision == "HAM":
+                    log.warning("%s UID %d: likely not spam (score=%.2f, symbols=%s)",
+                                IMAP_SPAM, uid, score, top_symbols)
+                elif not rescued:
+                    log.info("%s UID %d -> %s (score=%.2f)", IMAP_SPAM, uid, decision, score)
+                log_to_db(uidvalidity, uid, msg, msg_hash, score, decision, top_symbols, False,
+                          message_origin(msg, result["options"]), found_in="spam", rescued=rescued)
+        if baseline is None:
+            save_state(state_key, uidvalidity, uid)
+
+    if baseline is not None:
+        save_state(state_key, uidvalidity, baseline)
+
+
 def process_learn_folder(conn: imaplib.IMAP4, folder: str, kind: str) -> None:
     def done(uidvalidity: int, uid: int) -> bool:
         return is_learned(folder, uidvalidity, uid)
@@ -849,9 +945,12 @@ def process_learn_folder(conn: imaplib.IMAP4, folder: str, kind: str) -> None:
         raw_eml = fetch(conn, uid)
         if raw_eml is not None:
             msg = message_from_bytes(raw_eml)
-            if kind == "spam" and moved_by_us(hashlib.sha256(raw_eml).hexdigest()):
+            msg_hash = hashlib.sha256(raw_eml).hexdigest()
+            if kind == "spam" and moved_by_us(msg_hash):
                 # Our own verdict: learning from it would only reinforce itself.
                 result = "skipped (moved by filter)"
+            elif kind == "spam" and likely_ham_in_spam(msg_hash):
+                result = "skipped (likely not spam)"
             else:
                 result = learn_rspamd(raw_eml, kind)
                 log.info("%s UID %d: learn %s -> %s", folder, uid, kind, result)
@@ -866,6 +965,8 @@ def process_learn_folder(conn: imaplib.IMAP4, folder: str, kind: str) -> None:
 def run_cycle() -> None:
     with imap_login() as conn:
         tasks = [("inbox", lambda: process_inbox(conn))]
+        if SPAM_CHECK_ENABLED:
+            tasks.append((f"check {IMAP_SPAM}", lambda: process_spam_folder(conn)))
         if LEARN_ENABLED:
             if LEARN_SPAM_FOLDER:
                 tasks.append((f"learn spam from {LEARN_SPAM_FOLDER}",
@@ -923,8 +1024,10 @@ def backfill_origin() -> None:
 def main() -> None:
     init_db()
     log.info(
-        "Started imap-agent v%s (host=%s, inbox=%s, spam=%s, dry_run=%s, pass_ip=%s, learn=%s)",
-        __version__, IMAP_HOST, IMAP_INBOX, IMAP_SPAM, DRY_RUN, RSPAMD_PASS_IP,
+        "Started imap-agent v%s (host=%s, inbox=%s, spam=%s, spam_check=%s, rescue=%s, dry_run=%s, pass_ip=%s, "
+        "learn=%s)",
+        __version__, IMAP_HOST, IMAP_INBOX, IMAP_SPAM, SPAM_CHECK_ENABLED, RESCUE_WHITELISTED, DRY_RUN,
+        RSPAMD_PASS_IP,
         f"spam:{LEARN_SPAM_FOLDER or '-'} ham:{LEARN_HAM_FOLDER or '-'}" if LEARN_ENABLED else "off",
     )
     if LEARN_ENABLED and not RSPAMD_ENABLE_PASSWORD:
