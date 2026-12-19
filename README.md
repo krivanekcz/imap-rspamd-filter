@@ -1,1 +1,183 @@
 # imap-rspamd-filter
+
+Watches IMAP mailboxes, scores every new message with rspamd and moves spam
+to the spam folder. One agent container runs per mailbox; a small dashboard
+shows the decisions.
+
+| Service | Role |
+|---|---|
+| `agent-*` | Polls the inbox, sends new messages to rspamd, moves spam, optionally trains Bayes |
+| `rspamd` | Scoring; controller/web UI on `:11334`, password-protected |
+| `redis` | Bayes and rspamd state (valkey) |
+| `unbound` | Local resolver so RBL lookups aren't refused |
+| `web-ui` | Dashboard on `:8000`, HTTP basic auth |
+| `docker-proxy` | Gate to the Docker API for the dashboard's Logs and Admin tabs |
+
+## Setup
+
+1. **rspamd passwords.** Generate two hashes and put them in
+   `rspamd/override.d/worker-controller.inc` (git-ignored; see the `.example`):
+
+   ```sh
+   docker compose run --rm rspamd rspamadm pw -p 'read-only-password'
+   docker compose run --rm rspamd rspamadm pw -p 'enable-password'
+   ```
+
+   Only connections from inside the rspamd container skip the password.
+   The rspamd web UI (`http://<host>:11334`) and the dashboard (`http://<host>:8000`)
+   are published on all host interfaces so they can be reached from the LAN.
+   Both are plain HTTP: keep the host off the public internet, or firewall these
+   ports to your LAN.
+
+2. **`.env.common`** (shared by all agents):
+
+   ```ini
+   IMAP_HOST=imap.example.org
+   IMAP_PORT=993
+   IMAP_INBOX_FOLDER=INBOX
+   IMAP_SPAM_FOLDER=spam                   # case-sensitive: seznam.cz uses "spam"
+   POLL_INTERVAL=60
+   SPAM_THRESHOLD=8.0
+   HAM_THRESHOLD=2.0
+   DRY_RUN=true
+   RSPAMD_ENABLE_PASSWORD=enable-password   # needed for learning
+   ```
+
+3. **`.env.<account>`** per mailbox: `ACCOUNT_NAME`, `IMAP_USER`, `IMAP_PASSWORD`.
+
+4. **`.env.web`**:
+
+   ```ini
+   DASHBOARD_USER=admin
+   DASHBOARD_PASSWORD=...           # required, the dashboard refuses to serve without it
+   RSPAMD_PASSWORD=read-only-password
+   ```
+
+5. `docker compose up -d --build`
+
+## Sender blacklist / whitelist
+
+Tap a message in the dashboard to put its sender's address or whole domain on
+the blacklist or whitelist; the "Sender lists" card shows and removes entries.
+The lists are rspamd map files in the `lists_data` volume, used by the multimap
+rules in `rspamd/local.d/multimap.conf`, and rspamd reloads them within about
+a minute. They only affect mail scored after the change.
+
+- Blacklist adds +20, so the message ends up as SPAM.
+- Whitelist adds -20, but only when the sender's domain passes DMARC or has an
+  aligned DKIM signature, so a forged From of a whitelisted sender is not let
+  through. Senders without DKIM/DMARC can't be whitelisted this way.
+- Matching uses the visible From header: exact address, or exact domain
+  (subdomains are not included).
+
+Adding a sender from a message's menu also moves **that message**:
+blacklisting moves it to the spam folder, whitelisting moves it back to INBOX.
+Each message shows a green INBOX or red SPAM badge for where it is. The
+dashboard has no mailbox passwords: it queues the move in the database
+(`move_requests`) and the account's agent carries it out within a few seconds.
+Moves are skipped while `DRY_RUN` is on. A message that comes back to INBOX
+after being checked once (restored here or by hand in a mail client) is
+recognised by its content and not judged or moved again.
+
+## Message origin
+
+Each message in the dashboard shows where it came from and whether it was
+signed:
+
+- **IP and country**: the server that handed the message to your provider,
+  read from the provider's own `Received` header, with a flag from the free
+  DB-IP country database. The database is downloaded when the `web-ui` image is
+  built and looked up locally, so no IP leaves the server; rebuild the image
+  now and then to refresh it. `AS…` is the network (from rspamd).
+- **DKIM**: ✓ valid, ✗ invalid, ? couldn't be checked, or not signed, with the
+  signing domain. Amber ✓ means the signature is valid but from a different
+  domain than the sender's (common with mailing lists and bulk senders).
+
+Messages logged before this was added can be filled in afterwards; it reads
+the inbox read-only and only updates these fields:
+
+```sh
+docker compose exec agent-ucet1 python main.py --backfill-origin
+```
+
+## Dashboard tabs
+
+- **Overview**: verdicts, rspamd stats, recent messages, sender lists.
+- **Logs**: live logs of every container in the stack (polled every 2 s),
+  filterable by container or to errors/warnings only.
+- **Admin**:
+  - **Spam threshold** slider: the score at which new mail is moved to spam,
+    with a preview of how many recent messages it would catch. Stored in the
+    database and picked up by the agents at their next check; `SPAM_THRESHOLD`
+    in `.env.common` is only the default until it is first changed here.
+  - **Learn from Spam folder**: each agent reads its account's spam folder
+    (read-only) and teaches rspamd's Bayes every message as spam, skipping ones
+    learned before and the ones the filter moved there itself. Shows progress
+    and how many spam/ham learns Bayes has (it needs 200 of each).
+  - Container status and restart buttons, plus "Restart all"
+  (unbound, redis, rspamd first, the dashboard last). Restart keeps the current
+  config and image; after code or compose changes run
+  `docker compose up -d --build` on the server instead.
+
+The dashboard doesn't get the Docker socket itself: `docker-proxy` (HAProxy,
+`docker-proxy/haproxy.cfg`) only lets through listing and inspecting
+containers, reading logs and restarting, and refuses everything else
+(creating containers, exec, stop/kill, images, volumes...). It sits on an
+internal network that only `web-ui` can reach, and the dashboard only touches
+containers of its own compose project. Anyone with the dashboard password can
+still read all logs and restart containers.
+
+## Tests
+
+```bash
+tests/run.sh                  # unit and API tests, in Docker (Python 3.12)
+tests/run.sh --integration    # also IMAP tests against a throwaway GreenMail server
+tests/run.sh -k threshold     # extra arguments go to pytest
+```
+
+- The agent is tested against an in-memory IMAP server (`tests/fake_imap.py`):
+  filtering, the dashboard's moves, bulk learning (including that the spam
+  folder stays read-only), and that a plain `EXPUNGE` never runs.
+- The dashboard is tested through FastAPI's test client: login, the CSRF
+  checks, sender lists, threshold, learning, the page, and the Docker
+  endpoints against a fake Docker API.
+- rspamd is replaced in every test, and no test touches a real mailbox.
+
+GitHub Actions runs everything, the integration tests included, on every
+push and pull request (`.github/workflows/tests.yml`).
+
+## Agent settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DRY_RUN` | `true` | Score and log only, never move mail |
+| `SPAM_THRESHOLD` / `HAM_THRESHOLD` | `8.0` / `2.0` | Score ≥ spam threshold is moved; between the two is logged as GRAYZONE. The spam threshold is only the initial default: once set from the dashboard's Admin tab, that value wins |
+| `INITIAL_SCAN_DAYS` | `1` | On first start, or when the server resets UIDVALIDITY, also check messages from this many days back |
+| `RSPAMD_PASS_IP` | `false` | Pass the sender's IP and HELO (from `Received` headers) to rspamd so SPF and IP blocklists work. See below |
+| `TRUSTED_RELAYS` | empty | Comma-separated CIDRs of your provider's own public relays, skipped when looking for the sender's IP |
+| `LEARN_ENABLED` | `false` | Train rspamd Bayes from folders |
+| `LEARN_SPAM_FOLDER` | `$IMAP_SPAM_FOLDER` | New messages here are learned as spam, except the ones this filter moved itself |
+| `LEARN_HAM_FOLDER` | empty | New messages here are learned as ham (e.g. a "NotSpam" folder for false positives) |
+
+The agent remembers the last processed UID per folder and UIDVALIDITY, so
+messages are checked even if they were already read on another device.
+
+### Sender IP (`RSPAMD_PASS_IP`)
+
+Over IMAP the real connecting IP is only known from `Received` headers. The
+agent takes the first one, reading from the top, whose sending IP is public
+and not in `TRUSTED_RELAYS`. If your provider passes mail through its own
+public-IP hops, list them in `TRUSTED_RELAYS` **before** enabling this.
+Otherwise rspamd sees the provider's relay as the sender and SPF fails on
+legitimate mail. Check a few messages' headers first.
+
+Envelope sender (`Return-Path`) and recipient (`Delivered-To`, `X-Original-To`
+or `IMAP_USER`) are always passed.
+
+### Bayes training
+
+rspamd's Bayes classifier needs about 200 spam and 200 ham messages before it
+contributes to scores. With `LEARN_ENABLED=true`, anything the user drags into
+the spam folder is learned as spam. Point `LEARN_HAM_FOLDER` at a folder where
+false positives get rescued to learn ham. For a one-off pass over everything
+already in the spam folder, use **Learn from Spam folder** in the Admin tab.

@@ -1,0 +1,10 @@
+# Environment files
+.env
+.env.*
+
+# rspamd controller passwords
+rspamd/override.d/worker-controller.inc
+
+# Python
+__pycache__/
+*.pyc

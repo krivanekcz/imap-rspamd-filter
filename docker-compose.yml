@@ -1,0 +1,98 @@
+x-imap-agent: &imap-agent-base
+  build: ./agent
+  restart: unless-stopped
+  depends_on:
+    - rspamd
+  volumes:
+    - agent_data:/data
+  environment:
+    DB_PATH: /data/mail_filter.db
+    RSPAMD_CHECK_URL: http://rspamd:11333/checkv2
+    RSPAMD_CONTROLLER_URL: http://rspamd:11334
+
+services:
+  unbound:
+    image: mvance/unbound:latest
+    restart: unless-stopped
+    volumes:
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+  redis:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: valkey-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  rspamd:
+    image: rspamd/rspamd:latest
+    restart: unless-stopped
+    depends_on:
+      - redis
+    ports:
+      # Web UI / controller on all host interfaces (LAN access); password-protected,
+      # only connections from inside the container skip the password (secure_ip).
+      - "11334:11334"
+    volumes:
+      - ./rspamd/local.d:/etc/rspamd/local.d:ro
+      - ./rspamd/override.d:/etc/rspamd/override.d:ro
+      - rspamd_data:/var/lib/rspamd
+      - lists_data:/etc/rspamd/lists:ro
+
+  agent-ucet1:
+    <<: *imap-agent-base
+    env_file:
+      - .env.common
+      - .env.ucet1
+
+  agent-ucet2:
+    <<: *imap-agent-base
+    env_file:
+      - .env.common
+      - .env.ucet2
+
+  # Read-only-ish Docker API for the dashboard's Logs and Admin tabs: only
+  # container list/inspect/logs and restart pass (see docker-proxy/haproxy.cfg).
+  docker-proxy:
+    image: haproxy:3.0-alpine
+    restart: unless-stopped
+    user: "0:0"   # needs the root-owned Docker socket
+    read_only: true
+    volumes:
+      - ./docker-proxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - docker_api
+
+  web-ui:
+    build: ./web
+    restart: unless-stopped
+    depends_on:
+      - rspamd
+      - docker-proxy
+    networks:
+      - default
+      - docker_api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env.web
+    volumes:
+      - agent_data:/data
+      - lists_data:/lists
+    environment:
+      DB_PATH: /data/mail_filter.db
+      LISTS_DIR: /lists
+      DOCKER_API_URL: http://docker-proxy:2375
+      RSPAMD_STAT_URL: http://rspamd:11334/stat
+
+volumes:
+  redis_data:
+  rspamd_data:
+  agent_data:
+  lists_data:
+
+networks:
+  default:
+  # Only the dashboard can reach the Docker API proxy.
+  docker_api:
+    internal: true
