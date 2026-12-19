@@ -445,6 +445,11 @@ def check_rspamd(raw_eml: bytes, msg: Message) -> dict:
     except requests.RequestException as exc:
         raise TransientError(f"rspamd check failed: {exc}") from exc
     data = resp.json()
+    if data.get("action") == "soft reject":
+        # A pre-filter (greylisting, rate limiting) deferred the check without
+        # scoring: score 0 here is not a verdict. Try again next cycle.
+        why = (data.get("messages") or {}).get("smtp_message") or "no reason given"
+        raise TransientError(f"rspamd deferred the check ({why}), no verdict")
     symbols = {k: v.get("score", 0.0) for k, v in data.get("symbols", {}).items()}
     options = {k: v.get("options") or [] for k, v in data.get("symbols", {}).items()}
     return {

@@ -56,6 +56,21 @@ def test_check_rspamd_failure_is_transient(agent, post, failure):
         agent.check_rspamd(raw, message_from_bytes(raw))
 
 
+def test_check_rspamd_soft_reject_is_not_a_verdict(agent, post):
+    """A greylist pre-result says 'soft reject' with score 0: that must not pass as ham."""
+    post(Resp(data={"score": 0.0, "action": "soft reject", "symbols": {"GREYLIST": {"score": 0}},
+                    "messages": {"smtp_message": "Try again later"}}))
+    raw = make_msg("Hi")
+    with pytest.raises(agent.TransientError, match="Try again later"):
+        agent.check_rspamd(raw, message_from_bytes(raw))
+
+
+def test_rspamd_config_disables_greylisting():
+    from conftest import ROOT
+    conf = (ROOT / "rspamd" / "local.d" / "greylist.conf").read_text()
+    assert "enabled = false;" in conf
+
+
 @pytest.mark.parametrize("response,expected", [
     (Resp(200, {"success": True}), "learned"),
     (Resp(208, {"error": "<x> has been already learned as spam, ignore it"}), "already learned"),
