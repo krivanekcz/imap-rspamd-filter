@@ -23,7 +23,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-__version__ = "1.0.0"  # keep in step with agent/main.py
+# Set at build time by ./deploy.sh from GitVersion (see GitVersion.yml).
+__version__ = os.getenv("APP_VERSION", "").strip() or "dev"
 
 DB_PATH = os.getenv("DB_PATH", "/data/mail_filter.db")
 RSPAMD_STAT_URL = os.getenv("RSPAMD_STAT_URL", "http://rspamd:11334/stat")

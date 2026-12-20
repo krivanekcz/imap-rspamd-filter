@@ -1,0 +1,14 @@
+# Version shown in the dashboard header and the agent startup log.
+# Computed at deploy time by ./version.sh (GitVersion in Docker) and passed to
+# the images as APP_VERSION. GitFlow: releases are tagged vX.Y.Z on main.
+workflow: GitFlow/v1
+tag-prefix: '[vV]?'
+branches:
+  develop:
+    label: alpha
+  feature:
+    label: alpha.{BranchName}   # 1.1.0-alpha.learn-inbox.1
+  release:
+    label: beta
+  hotfix:
+    label: beta

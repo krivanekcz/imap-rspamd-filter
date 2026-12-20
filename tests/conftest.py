@@ -38,7 +38,7 @@ AGENT_ENV = {
     "RSPAMD_ENABLE_PASSWORD": "",
 }
 # Anything else the modules read that might leak in from the caller's shell.
-_CLEAR = ("LEARN_SPAM_FOLDER", "LEARN_HAM_FOLDER", "POLL_INTERVAL", "DOCKER_API_URL", "GEOIP_DB")
+_CLEAR = ("LEARN_SPAM_FOLDER", "LEARN_HAM_FOLDER", "POLL_INTERVAL", "DOCKER_API_URL", "GEOIP_DB", "APP_VERSION")
 
 
 def load_module(path: pathlib.Path, name: str):

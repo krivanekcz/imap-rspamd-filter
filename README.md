@@ -61,7 +61,25 @@ shows the decisions.
    RSPAMD_PASSWORD=read-only-password
    ```
 
-5. `docker compose up -d --build`
+5. `./deploy.sh` (or `./deploy.sh web-ui agent-ucet1` for just some services)
+
+### Version
+
+The dashboard header and each agent's startup log show the version of the
+code that is running. `./deploy.sh` works it out with
+[GitVersion](https://gitversion.net) (`GitVersion.yml`, run in Docker by
+`./version.sh`) and builds it into the images as `APP_VERSION`. The repo
+follows GitFlow, and releases are tagged `vX.Y.Z` on `main`:
+
+| Branch | Example |
+|---|---|
+| `main` | `1.0.0` |
+| `develop` | `1.1.0-alpha.8` |
+| `feature/*` | `1.1.0-alpha.learn-inbox.1` (branch name included) |
+| `release/*`, `hotfix/*` | `1.1.0-beta.1` |
+
+A plain `docker compose up -d --build` still works, but then the version
+shows as `dev`.
 
 ## Sender blacklist / whitelist
 
@@ -129,8 +147,8 @@ docker compose exec agent-ucet1 python main.py --backfill-origin
     are learned, so clear spam out of INBOX first.
   - Container status and restart buttons, plus "Restart all"
   (unbound, redis, rspamd first, the dashboard last). Restart keeps the current
-  config and image; after code or compose changes run
-  `docker compose up -d --build` on the server instead.
+  config and image; after code or compose changes run `./deploy.sh` on the
+  server instead.
 
 The dashboard doesn't get the Docker socket itself: `docker-proxy` (HAProxy,
 `docker-proxy/haproxy.cfg`) only lets through listing and inspecting

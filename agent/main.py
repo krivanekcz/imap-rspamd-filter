@@ -19,7 +19,8 @@ from email.utils import parseaddr
 import requests
 import ssl
 
-__version__ = "1.0.0"  # keep in step with web/app.py
+# Set at build time by ./deploy.sh from GitVersion (see GitVersion.yml).
+__version__ = os.getenv("APP_VERSION", "").strip() or "dev"
 
 
 def _env_bool(name: str, default: str) -> bool:

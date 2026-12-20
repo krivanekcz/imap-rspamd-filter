@@ -1,14 +1,40 @@
-"""Version string: the same in both apps, shown in the dashboard header and the agent startup log."""
+"""Version string: set at build time (APP_VERSION from GitVersion), shown in the
+dashboard header and the agent startup log."""
 import logging
+import os
+import pathlib
 import re
 
 import pytest
 
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-def test_versions_match(agent, load_web):
+
+def test_version_defaults_to_dev(agent, load_web):
     web_mod, _ = load_web()
-    assert re.fullmatch(r"\d+\.\d+\.\d+", agent.__version__)
-    assert web_mod.__version__ == agent.__version__
+    assert agent.__version__ == web_mod.__version__ == "dev"
+
+
+def test_version_from_build(load_agent, load_web):
+    agent = load_agent(APP_VERSION="1.1.0-alpha.8")
+    web_mod, client = load_web()
+    assert agent.__version__ == web_mod.__version__ == "1.1.0-alpha.8"
+    assert '<span class="ver">v1.1.0-alpha.8</span>' in client.get("/").text
+
+
+@pytest.mark.parametrize("dockerfile", ["agent/Dockerfile", "web/Dockerfile"])
+def test_images_take_version_build_arg(dockerfile):
+    text = (ROOT / dockerfile).read_text()
+    assert "ARG APP_VERSION=dev" in text and "ENV APP_VERSION=$APP_VERSION" in text
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert compose.count("APP_VERSION: ${APP_VERSION:-dev}") == 2
+
+
+def test_gitversion_labels():
+    cfg = (ROOT / "GitVersion.yml").read_text()
+    labels = dict(re.findall(r"^  (\w+):\n    label: (\S+)", cfg, re.M))
+    assert labels == {"develop": "alpha", "feature": "alpha.{BranchName}", "release": "beta", "hotfix": "beta"}
+    assert os.access(ROOT / "version.sh", os.X_OK) and os.access(ROOT / "deploy.sh", os.X_OK)
 
 
 def test_dashboard_header_shows_version(web):
