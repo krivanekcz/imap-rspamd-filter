@@ -258,6 +258,21 @@ def test_dashboard_move_only_own_account(agent, imap, scorer, db_path):
     assert imap.logins == logins      # no pending work: doesn't even log in
 
 
+def test_backfill_origin_adds_server_names(agent, imap, scorer, monkeypatch, db_path):
+    scorer(agent)
+    imap.add("INBOX", make_msg("Old row", received=[
+        "from bulk.example (mta7.esp.example [185.181.177.65]) by mx1.seznam.cz; Fri"]))
+    agent.run_cycle()
+    with sqlite3.connect(db_path) as c:      # as logged before helo/rdns were recorded
+        c.execute("UPDATE logs SET helo = NULL, rdns = NULL")
+    monkeypatch.setattr(agent, "check_rspamd", lambda *a: pytest.fail("rspamd not needed for names"))
+    writes = len(imap.writes)
+    agent.backfill_origin()
+    (row,) = rows(db_path, "SELECT ip, helo, rdns FROM logs")
+    assert row == {"ip": "185.181.177.65", "helo": "bulk.example", "rdns": "mta7.esp.example"}
+    assert imap.writes[writes:] == []          # read-only
+
+
 # ------------------------------------------------------------------ bulk learning
 
 @pytest.fixture

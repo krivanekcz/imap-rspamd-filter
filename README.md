@@ -108,17 +108,25 @@ recognised by its content and not judged or moved again.
 
 ## Message origin
 
-Each message in the dashboard shows where it came from and whether it was
-signed:
+Each message card shows where it came from and whether it is genuine:
 
-- **IP and country**: the server that handed the message to your provider,
-  read from the provider's own `Received` header, with a flag from the free
-  DB-IP country database. The database is downloaded when the `web-ui` image is
-  built and looked up locally, so no IP leaves the server; rebuild the image
-  now and then to refresh it. `AS…` is the network (from rspamd).
-- **DKIM**: ✓ valid, ✗ invalid, ? couldn't be checked, or not signed, with the
-  signing domain. Amber ✓ means the signature is valid but from a different
-  domain than the sender's (common with mailing lists and bulk senders).
+- **Origin line**: flag and country, IP and hostname of the server that handed
+  the message to your provider, read from the provider's own `Received`
+  header. The hostname is the provider's reverse-DNS lookup of that IP, or,
+  when there is none, the name the server announced itself with (`HELO`);
+  hover for both. Countries come from the free DB-IP database, downloaded when
+  the `web-ui` image is built and looked up locally, so no IP leaves the
+  server; rebuild the image now and then to refresh it. `AS…` is the network
+  (from rspamd). At the end, `via …` names the sending software (`X-Mailer` /
+  `User-Agent`) when the message says.
+- **SPF, DKIM, DMARC** pills: ✓ pass, ✗ fail, ? couldn't be checked, or not
+  published. DMARC is the one that answers "is the From address genuine".
+  Amber DKIM ✓ means a valid signature from a different domain than the
+  sender's (common with mailing lists). SPF needs the sender's IP:
+  `SPF n/a` means `RSPAMD_PASS_IP` is off for that account.
+- **newsletter**: the message has a `List-Unsubscribe` or `List-Id` header.
+- **Reply-To** (in the tap menu): where replies would go, when that isn't the
+  sender. Flagged amber when it's another domain and DMARC failed too.
 
 Messages logged before this was added can be filled in afterwards; it reads
 the inbox read-only and only updates these fields:
