@@ -169,6 +169,9 @@ def init_db() -> None:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS move_requests_pending ON move_requests (account, status)")
+        # Marked as spam/ham in the dashboard: learn it as that before moving.
+        if "learn" not in {r[1] for r in conn.execute("PRAGMA table_info(move_requests)")}:
+            conn.execute("ALTER TABLE move_requests ADD COLUMN learn TEXT")
         # Bulk Bayes learning the dashboard asks for, one request per account.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS learn_requests (
@@ -686,8 +689,8 @@ def _folder_name(logical: str) -> str:
     return IMAP_SPAM if logical == "spam" else IMAP_INBOX
 
 
-def _locate(conn: imaplib.IMAP4, uidvalidity: int, row: sqlite3.Row, folder: str) -> int | None:
-    """UID of the logged message in the selected folder ('inbox'/'spam'), verified by content hash."""
+def _locate(conn: imaplib.IMAP4, uidvalidity: int, row: sqlite3.Row, folder: str) -> tuple[int, bytes] | None:
+    """UID and content of the logged message in the selected folder ('inbox'/'spam'), verified by hash."""
     candidates = []
     if folder == (row["found_in"] or "inbox") and row["uidvalidity"] == uidvalidity and row["uid"]:
         candidates.append(int(row["uid"]))
@@ -699,29 +702,50 @@ def _locate(conn: imaplib.IMAP4, uidvalidity: int, row: sqlite3.Row, folder: str
     for uid in dict.fromkeys(candidates):
         raw = fetch(conn, uid)
         if raw is not None and (not row["msg_hash"] or hashlib.sha256(raw).hexdigest() == row["msg_hash"]):
-            return uid
+            return uid, raw
     return None
+
+
+def _learn_marked(row: sqlite3.Row, folder: str, uidvalidity: int, uid: int, raw: bytes) -> str:
+    """Learn a message the user marked as spam/ham; returns rspamd's answer."""
+    kind = row["learn"]
+    result = learn_rspamd(raw, kind)
+    log_learned(_folder_name(folder), uidvalidity, uid, kind, message_from_bytes(raw), f"marked: {result}")
+    if result.startswith("skipped"):
+        raise ValueError(f"rspamd didn't learn it: {result}")
+    return f"learned as {kind}" if result == "learned" else f"{result} as {kind}"
 
 
 def _do_move(conn: imaplib.IMAP4, row: sqlite3.Row) -> tuple[str, str]:
     target, source = row["target"], row["folder"] or "inbox"
-    if source == target:
+    learn = row["learn"]
+    if source == target and not learn:
         return "done", f"already in {_folder_name(target)}"
-    if DRY_RUN:
+    if DRY_RUN and not learn:
         return "skipped", "DRY_RUN is on: not moved"
     src, dst = _folder_name(source), _folder_name(target)
     uidvalidity, _ = select(conn, src)
-    uid = _locate(conn, uidvalidity, row, source)
-    if uid is None:
+    found = _locate(conn, uidvalidity, row, source)
+    if found is None and source != target:
         # Maybe it was already moved (by hand, or before a restart cut us off).
         uidvalidity, _ = select(conn, dst)
-        if _locate(conn, uidvalidity, row, target) is not None:
+        found = _locate(conn, uidvalidity, row, target)
+        if found is not None:
             _set_folder(row["log_id"], target)
-            return "done", f"already in {dst}"
+            if not learn:
+                return "done", f"already in {dst}"
+            return "done", f"{_learn_marked(row, target, uidvalidity, *found)}, already in {dst}"
+    if found is None:
         return "failed", f"message not found in {src}"
+    uid, raw = found
+    learned = _learn_marked(row, source, uidvalidity, uid, raw) if learn else ""
+    if source == target:
+        return "done", f"{learned}, already in {dst}"
+    if DRY_RUN:
+        return "done", f"{learned}; DRY_RUN is on: not moved"
     move_message(conn, uid, dst)
     _set_folder(row["log_id"], target)
-    return "done", f"moved to {dst}"
+    return "done", f"{learned}, moved to {dst}" if learned else f"moved to {dst}"
 
 
 def _set_folder(log_id: int, folder: str) -> None:
@@ -734,7 +758,7 @@ def process_move_requests() -> None:
         dbc.row_factory = sqlite3.Row
         rows = dbc.execute(
             """SELECT r.id, r.log_id, r.target, l.uid, l.uidvalidity, l.msg_hash, l.message_id, l.folder,
-                      l.found_in
+                      l.found_in, r.learn
                FROM move_requests r JOIN logs l ON l.id = r.log_id
                WHERE r.account = ? AND r.status = 'pending' ORDER BY r.id""",
             (ACCOUNT_NAME,),

@@ -111,7 +111,8 @@ def test_blacklisting_from_a_message_queues_a_move(web, db_path):
     assert client.post("/api/lists", json=body, headers=DASH).json()["move"]["id"] == move["id"]
 
     status = client.get(f"/api/moves/{move['id']}").json()
-    assert status == {"status": "pending", "result": None, "target": "spam", "log_id": log_id, "folder": "inbox"}
+    assert status == {"status": "pending", "result": None, "target": "spam", "learn": None, "log_id": log_id,
+                      "folder": "inbox"}
     assert client.get("/api/moves/9999").status_code == 404
 
 
@@ -269,6 +270,46 @@ def test_move_without_listing_rejects(web, db_path, body, code):
     _, client = web
     add_log(db_path)
     assert client.post("/api/moves", json=body, headers=DASH).status_code == code
+
+
+def test_mark_as_spam_learns_and_moves(web, db_path):
+    _, client = web
+    log_id = add_log(db_path, subject="Promo")
+    move = client.post("/api/mark", json={"log_id": log_id, "kind": "spam"}, headers=DASH).json()["move"]
+    assert move["target"] == "spam" and move["learn"] == "spam"
+    assert db_rows(db_path, "SELECT log_id, target, learn, status FROM move_requests") == [
+        (log_id, "spam", "spam", "pending")]
+    # Asking again reuses the pending request.
+    assert client.post("/api/mark", json={"log_id": log_id, "kind": "spam"}, headers=DASH).json()["move"]["id"] == move["id"]
+    # A plain move to the same folder is a separate request (it doesn't learn).
+    plain = client.post("/api/moves", json={"log_id": log_id, "target": "spam"}, headers=DASH).json()["move"]
+    assert plain["id"] != move["id"] and plain["learn"] is None
+    assert client.get(f"/api/moves/{move['id']}").json()["learn"] == "spam"
+    # The sender lists are untouched.
+    assert all(not v for lst in client.get("/api/lists").json().values() for v in lst.values())
+
+
+def test_mark_as_ham_already_in_inbox_still_learns(web, db_path):
+    _, client = web
+    log_id = add_log(db_path, subject="Fine", folder="inbox")
+    move = client.post("/api/mark", json={"log_id": log_id, "kind": "ham"}, headers=DASH).json()["move"]
+    assert move["target"] == "inbox" and move["learn"] == "ham"
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"log_id": 999, "kind": "spam"}, 404),
+    ({"log_id": 1, "kind": "eggs"}, 400),
+])
+def test_mark_rejects(web, db_path, body, code):
+    _, client = web
+    add_log(db_path)
+    assert client.post("/api/mark", json=body, headers=DASH).status_code == code
+
+
+def test_mark_needs_dashboard_header(web, db_path):
+    _, client = web
+    log_id = add_log(db_path)
+    assert client.post("/api/mark", json={"log_id": log_id, "kind": "spam"}).status_code == 403
 
 
 def test_move_without_listing_needs_dashboard_header(web, db_path):
