@@ -97,6 +97,20 @@ def test_message_traits_user_agent_list_id_and_unchecked_spf(agent):
     assert agent.message_traits(msg(), {})["newsletter"] == 0
 
 
+def test_spf_unchecked_without_envelope_sender(load_agent):
+    agent = load_agent(RSPAMD_PASS_IP="true")
+    sent = ["from mail.shop.example (mail.shop.example [185.181.177.65]) by mx1.seznam.cz; Fri"]
+    no_spf = {"R_SPF_NA": ["no SPF record"]}
+    # seznam.cz: IP known, but no Return-Path, so only HELO could be tested
+    assert agent.message_traits(msg(received=sent), no_spf)["spf"] == "unchecked"
+    # with an envelope sender, "no record" is a real answer
+    with_env = msg(received=sent, headers={"Return-Path": "<bounce@shop.example>"})
+    assert agent.message_traits(with_env, no_spf)["spf"] == "none"
+    assert agent.message_traits(with_env, {"R_SPF_ALLOW": []})["spf"] == "pass"
+    # a real verdict is kept even without Return-Path
+    assert agent.message_traits(msg(received=sent), {"R_SPF_FAIL": []})["spf"] == "fail"
+
+
 def test_message_origin_dkim_states(agent):
     def dkim(*trace):
         return agent.message_origin(msg(), {"DKIM_TRACE": list(trace)})["dkim"]

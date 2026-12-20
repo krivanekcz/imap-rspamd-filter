@@ -890,7 +890,8 @@ SPF_BADGE = {
     "neutral": ("off", "SPF ?", "The domain makes no statement about this server (neutral)"),
     "error": ("warn", "SPF ?", "SPF could not be checked (DNS or record error)"),
     "none": ("off", "No SPF", "The domain publishes no SPF record"),
-    "unchecked": ("off", "SPF n/a", "Not checked: the sender's IP isn't passed to rspamd (RSPAMD_PASS_IP)"),
+    "unchecked": ("off", "SPF n/a", "Not checked: rspamd didn't get the sender's IP (RSPAMD_PASS_IP) or "
+                                    "the envelope sender (some providers, e.g. seznam.cz, strip Return-Path)"),
 }
 DMARC_BADGE = {
     "pass": ("ok", "DMARC ✓", "The From domain is genuine (SPF or DKIM aligned with it)"),

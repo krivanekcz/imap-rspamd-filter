@@ -518,11 +518,15 @@ def _auth(options: dict, table) -> str | None:
 def message_traits(msg: Message, options: dict) -> dict:
     """SPF/DMARC verdicts and a few telling headers, for the dashboard.
 
-    SPF needs the sender's IP: without RSPAMD_PASS_IP rspamd can't check it,
-    which is stored as 'unchecked' rather than a misleading 'none'.
+    SPF needs the sender's IP and the envelope sender (Return-Path). Without
+    either, rspamd can only test the HELO name and reports "no SPF record";
+    that is stored as 'unchecked' rather than a misleading 'none'. seznam.cz,
+    for one, strips Return-Path.
     """
     spf = _auth(options, SPF_SYMBOLS)
-    if not RSPAMD_PASS_IP and spf in (None, "none"):
+    no_ip = not RSPAMD_PASS_IP or sending_server(msg) is None
+    no_envelope = not parseaddr(msg.get("Return-Path", ""))[1]
+    if spf in (None, "none") and (no_ip or no_envelope):
         spf = "unchecked"
     mailer = _decode_hdr(msg.get("X-Mailer") or msg.get("User-Agent")).strip()
     unsub = " ".join(_decode_hdr(msg.get("List-Unsubscribe")).split())
