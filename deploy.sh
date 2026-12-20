@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build and (re)start the stack with the version of the checked-out code baked in.
 #   ./deploy.sh                      # everything
-#   ./deploy.sh web-ui agent-ucet1   # just these services
+#   ./deploy.sh web-ui agent-gmail   # just these services
 set -eu
 cd "$(dirname "$0")"
 APP_VERSION=$(./version.sh)

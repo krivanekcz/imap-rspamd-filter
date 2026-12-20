@@ -41,25 +41,26 @@ services:
       - rspamd_data:/var/lib/rspamd
       - lists_data:/etc/rspamd/lists:ro
 
-  agent-ucet1:
+  agent-drsnejsever:
     <<: *imap-agent-base
     env_file:
       - .env.common
-      - .env.ucet1
+      - .env.drsnejsever
 
-  agent-ucet2:
+  agent-seznam:
     <<: *imap-agent-base
     env_file:
       - .env.common
-      - .env.ucet2
+      - .env.seznam
 
-  # Add a mailbox: copy a service like this one and give it its own env file.
-  # Until IMAP_USER and IMAP_PASSWORD are filled in, the agent only waits.
-  agent-ucet3:
+  # Add a mailbox: copy a service like this one, named agent-<account>, and
+  # give it its own .env.<account>. Until IMAP_USER and IMAP_PASSWORD are
+  # filled in, the agent only waits.
+  agent-gmail:
     <<: *imap-agent-base
     env_file:
       - .env.common
-      - .env.ucet3
+      - .env.gmail
 
   # Read-only-ish Docker API for the dashboard's Logs and Admin tabs: only
   # container list/inspect/logs and restart pass (see docker-proxy/haproxy.cfg).
