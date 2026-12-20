@@ -60,6 +60,7 @@ class FakeServer:
         self.writes: list[tuple[str, str]] = []      # (folder, command) of every write
         self.selects: list[tuple[str, bool]] = []    # (folder, readonly)
         self.logins = 0
+        self.refuse_login: bytes | None = None   # set to make LOGIN fail with this text
 
     def create(self, name: str, flags: str = "") -> Folder:
         self.folders[name] = Folder(name, flags, uidvalidity=1000 + len(self.folders))
@@ -94,7 +95,13 @@ class FakeConn:
     # -- session
     def login(self, user, password):
         self.server.logins += 1
+        if self.server.refuse_login:
+            import imaplib
+            raise imaplib.IMAP4.error(self.server.refuse_login)
         return "OK", [b"LOGIN completed"]
+
+    def shutdown(self):
+        pass
 
     def capability(self):
         return "OK", [" ".join(self.server.caps).encode()]
