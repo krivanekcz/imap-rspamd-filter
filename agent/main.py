@@ -101,6 +101,8 @@ WHITELIST_SYMBOLS = ("USER_WHITELIST_FROM", "USER_WHITELIST_DOMAIN")
 LEARN_ENABLED = _env_bool("LEARN_ENABLED", "false")
 LEARN_SPAM_FOLDER = os.getenv("LEARN_SPAM_FOLDER", IMAP_SPAM)
 LEARN_HAM_FOLDER = os.getenv("LEARN_HAM_FOLDER", "")
+# "Learn from INBOX" takes only the newest this many messages (0 = all).
+LEARN_INBOX_MAX = int(os.getenv("LEARN_INBOX_MAX", "500"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -928,24 +930,57 @@ def _learn_update(req_id: int, **fields) -> None:
         dbc.execute(f"UPDATE learn_requests SET {cols} WHERE id = ?", (*fields.values(), req_id))
 
 
-def bulk_learn_spam(req_id: int) -> tuple[str, str]:
-    """Learn every message in the spam folder as spam, oldest first.
+def filter_verdict(msg_hash: str) -> str | None:
+    """This message's latest verdict: the user's mark if any, else rspamd's ('SPAM', 'HAM', ...)."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(UPPER(marked), decision) FROM logs WHERE account = ? AND msg_hash = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (ACCOUNT_NAME, msg_hash),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def _bulk_skip(kind: str, msg_hash: str) -> str | None:
+    """Why this message must not be learned as `kind`, or None to learn it."""
+    if kind == "spam":
+        if moved_by_us(msg_hash):
+            return "skipped (moved by filter)"   # our own verdict would only reinforce itself
+        if likely_ham_in_spam(msg_hash):
+            return "skipped (likely not spam)"
+        return None
+    # ham from INBOX: only what the filter let through as ham, or the user marked as ham.
+    # Never checked (older than the filter) counts as the user's own: it is learned.
+    verdict = filter_verdict(msg_hash)
+    if verdict is None or verdict == "HAM":
+        return None
+    return f"skipped (scored {verdict.lower()})"
+
+
+def bulk_learn(req_id: int, kind: str = "spam") -> tuple[str, str]:
+    """Learn a whole folder: the spam folder as spam, or INBOX as ham.
 
     The folder is opened read-only (EXAMINE, BODY.PEEK): nothing in the
-    mailbox changes. Messages learned before are skipped, and so are the
-    ones this filter moved itself (learning those would only reinforce its
-    own verdicts).
+    mailbox changes. Messages learned before are skipped. As spam it also
+    skips the ones this filter moved itself (learning those would only
+    reinforce its own verdicts); as ham it skips what the filter scored as
+    spam or grayzone (unless the user marked it as ham) and takes only the
+    newest LEARN_INBOX_MAX messages, so ham doesn't swamp spam in Bayes.
     """
+    if kind not in ("spam", "ham"):
+        return "failed", f"unknown kind {kind!r}"
     counts = {"done": 0, "learned": 0, "already": 0, "skipped": 0}
     with imap_login() as conn:
-        folder = LEARN_SPAM_FOLDER or IMAP_SPAM
+        folder = (LEARN_SPAM_FOLDER or IMAP_SPAM) if kind == "spam" else IMAP_INBOX
         typ, data = conn.select(_q(folder), readonly=True)
         if typ != "OK":
             return "failed", f"cannot open {folder}: {data}"
         uidvalidity = _resp_int(conn, "UIDVALIDITY")
         uids = _search(conn, "ALL")
+        if kind == "ham" and LEARN_INBOX_MAX > 0:
+            uids = uids[-LEARN_INBOX_MAX:]
         _learn_update(req_id, total=len(uids))
-        log.info("Bulk learn #%d: %d message(s) in %s", req_id, len(uids), folder)
+        log.info("Bulk learn #%d: %d message(s) in %s as %s", req_id, len(uids), folder, kind)
         for n, uid in enumerate(uids, 1):
             if is_learned(folder, uidvalidity, uid):
                 counts["already"] += 1
@@ -955,18 +990,14 @@ def bulk_learn_spam(req_id: int) -> tuple[str, str]:
                     counts["skipped"] += 1
                 else:
                     msg = message_from_bytes(raw_eml)
-                    msg_hash = hashlib.sha256(raw_eml).hexdigest()
-                    if moved_by_us(msg_hash):
-                        result = "skipped (moved by filter)"
-                    elif likely_ham_in_spam(msg_hash):
-                        result = "skipped (likely not spam)"
-                    else:
+                    result = _bulk_skip(kind, hashlib.sha256(raw_eml).hexdigest())
+                    if result is None:
                         try:
-                            result = learn_rspamd(raw_eml, "spam")
+                            result = learn_rspamd(raw_eml, kind)
                         except TransientError as exc:
                             _learn_update(req_id, **counts)
                             return "failed", str(exc)
-                    log_learned(folder, uidvalidity, uid, "spam", msg, result)
+                    log_learned(folder, uidvalidity, uid, kind, msg, result)
                     key = "learned" if result == "learned" else "already" if result == "already learned" else "skipped"
                     counts[key] += 1
             counts["done"] = n
@@ -979,14 +1010,14 @@ def bulk_learn_spam(req_id: int) -> tuple[str, str]:
 
 def process_learn_requests() -> None:
     with db() as dbc:
-        ids = [r[0] for r in dbc.execute(
-            "SELECT id FROM learn_requests WHERE account = ? AND status = 'pending' ORDER BY id",
+        ids = [(r[0], r[1]) for r in dbc.execute(
+            "SELECT id, kind FROM learn_requests WHERE account = ? AND status = 'pending' ORDER BY id",
             (ACCOUNT_NAME,),
         )]
-    for req_id in ids:
+    for req_id, kind in ids:
         _learn_update(req_id, status="running")
         try:
-            status, result = bulk_learn_spam(req_id)
+            status, result = bulk_learn(req_id, kind)
         except LoginRefused:
             _learn_update(req_id, status="pending")  # retried once a login works
             raise
