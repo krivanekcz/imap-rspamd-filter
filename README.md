@@ -39,8 +39,9 @@ shows the decisions.
    RSPAMD_ENABLE_PASSWORD=enable-password   # needed for learning
    ```
 
-3. **`.env.<account>`** per mailbox, one `agent-*` service each in
-   `docker-compose.yml` (see [Mail providers](#mail-providers)):
+3. **`.env.<account>`** per mailbox (e.g. `.env.gmail`), each with its own
+   `agent-<account>` service in `docker-compose.yml` (e.g. `agent-gmail`, see
+   [Mail providers](#mail-providers)):
 
    ```ini
    IMAP_PROVIDER=gmail          # or seznam, yahoo, icloud, fastmail, custom
@@ -61,7 +62,7 @@ shows the decisions.
    RSPAMD_PASSWORD=read-only-password
    ```
 
-5. `./deploy.sh` (or `./deploy.sh web-ui agent-ucet1` for just some services)
+5. `./deploy.sh` (or `./deploy.sh web-ui agent-gmail` for just some services)
 
 ### Version
 
@@ -123,7 +124,7 @@ Messages logged before this was added can be filled in afterwards; it reads
 the inbox read-only and only updates these fields:
 
 ```sh
-docker compose exec agent-ucet1 python main.py --backfill-origin
+docker compose exec agent-seznam python main.py --backfill-origin
 ```
 
 ## Dashboard tabs

@@ -9,7 +9,7 @@ import pytest
 
 from conftest import DASH
 
-SERVICES = ["agent-ucet1", "docker-proxy", "redis", "rspamd", "unbound", "web-ui"]
+SERVICES = ["agent-seznam", "docker-proxy", "redis", "rspamd", "unbound", "web-ui"]
 
 
 def frame(stream: int, text: str) -> bytes:
@@ -24,7 +24,7 @@ class FakeDocker:
         self.logs = {
             "id-rspamd": frame(1, "2026-12-18T10:00:02.5Z rspamd ready\n")
                          + frame(2, "2026-12-18T10:00:04.000000001Z rspamd warning\n"),
-            "id-agent-ucet1": frame(1, "2026-12-18T10:00:03Z agent started\n"),
+            "id-agent-seznam": frame(1, "2026-12-18T10:00:03Z agent started\n"),
         }
 
     def __call__(self, method, path, timeout=10):
@@ -70,7 +70,7 @@ def test_logs_merged_in_time_order(docker):
     _, client, _ = docker
     r = client.get("/api/logs").json()
     assert [(ln["c"], ln["s"], ln["t"]) for ln in r["lines"]] == [
-        ("rspamd", "stdout", "rspamd ready"), ("agent-ucet1", "stdout", "agent started"),
+        ("rspamd", "stdout", "rspamd ready"), ("agent-seznam", "stdout", "agent started"),
         ("rspamd", "stderr", "rspamd warning")]
     assert r["cursor"] == r["lines"][-1]["ns"] and r["errors"] == []
     # Polling with the cursor returns only newer lines.
@@ -98,7 +98,7 @@ def test_restart_unknown_service(docker):
 def test_restart_all_order(docker):
     _, client, fake = docker
     r = client.post("/api/restart-all", headers=DASH)
-    order = ["unbound", "redis", "rspamd", "agent-ucet1", "docker-proxy", "web-ui"]
+    order = ["unbound", "redis", "rspamd", "agent-seznam", "docker-proxy", "web-ui"]
     assert r.json() == {"restarting": order}
     assert fake.done.wait(5)
     assert fake.restarts == order
