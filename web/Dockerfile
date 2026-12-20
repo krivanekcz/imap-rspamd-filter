@@ -11,4 +11,8 @@ RUN mkdir -p /app/geoip && python fetch_geoip.py /app/geoip/dbip-country-lite.mm
 
 COPY app.py .
 
+# Shown in the dashboard header and agent log; set by ./deploy.sh (GitVersion).
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
+
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

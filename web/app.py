@@ -23,7 +23,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-__version__ = "1.0.0"  # keep in step with agent/main.py
+# Set at build time by ./deploy.sh from GitVersion (see GitVersion.yml).
+__version__ = os.getenv("APP_VERSION", "").strip() or "dev"
 
 DB_PATH = os.getenv("DB_PATH", "/data/mail_filter.db")
 RSPAMD_STAT_URL = os.getenv("RSPAMD_STAT_URL", "http://rspamd:11334/stat")
@@ -476,8 +477,15 @@ def get_learn():
     return learn_info()
 
 
+class LearnRequest(BaseModel):
+    kind: str = "spam"   # 'spam': learn the Spam folders; 'ham': learn INBOX
+
+
 @app.post("/api/learn", dependencies=[Depends(require_auth), Depends(require_same_origin)], status_code=202)
-def start_learn():
+def start_learn(req: LearnRequest | None = None):
+    kind = req.kind if req else "spam"
+    if kind not in ("spam", "ham"):
+        raise HTTPException(422, "kind must be 'spam' or 'ham'")
     accounts = _accounts()
     if not accounts:
         raise HTTPException(status.HTTP_409_CONFLICT, "No accounts have been checked yet")
@@ -489,8 +497,8 @@ def start_learn():
                     "SELECT 1 FROM learn_requests WHERE account = ? AND status IN ('pending', 'running')",
                     (account,)).fetchone()
                 if not busy:
-                    conn.execute("INSERT INTO learn_requests (ts, account) "
-                                 "VALUES (strftime('%Y-%m-%d %H:%M:%S', 'now'), ?)", (account,))
+                    conn.execute("INSERT INTO learn_requests (ts, account, kind) "
+                                 "VALUES (strftime('%Y-%m-%d %H:%M:%S', 'now'), ?, ?)", (account, kind))
     except sqlite3.OperationalError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Can't queue learning: {exc}") from exc
     finally:
@@ -1588,14 +1596,15 @@ thr.save.addEventListener('click', async () => {
 });
 
 // bulk learning
-const learnBtn = document.getElementById('learn-btn'), learnBox = document.getElementById('learn-status'),
+const learnBtns = [...document.querySelectorAll('.learn-btn')], learnBox = document.getElementById('learn-status'),
       bayesBox = document.getElementById('bayes');
 function learnLine(a) {
   if (!a.status) return 'Not run yet';
   if (a.status === 'pending') return 'Waiting for the agent…';
-  if (a.status === 'running') return a.total == null ? 'Opening the Spam folder…' : `Learning… ${a.done} of ${a.total}`;
+  const where = a.kind === 'ham' ? 'INBOX' : 'Spam folder';
+  if (a.status === 'running') return a.total == null ? `Opening ${where}…` : `${where}: learning… ${a.done} of ${a.total}`;
   const when = (a.done_ts || '').slice(0, 16).replace('T', ' ');
-  return (a.status === 'failed' ? 'Failed: ' : 'Done: ') + (a.result || '') + (when ? ` · ${when} UTC` : '');
+  return `${where}: ` + (a.status === 'failed' ? 'failed: ' : 'done: ') + (a.result || '') + (when ? ` · ${when} UTC` : '');
 }
 function renderLearn(d) {
   bayesBox.innerHTML = '';
@@ -1623,18 +1632,25 @@ function renderLearn(d) {
     }
     learnBox.appendChild(row);
   }
-  learnBtn.disabled = d.busy;
-  learnBtn.textContent = d.busy ? 'Learning…' : 'Learn from Spam folder';
+  for (const b of learnBtns) {
+    b.disabled = d.busy;
+    b.textContent = d.busy ? 'Learning…' : b.dataset.label;
+  }
 }
 async function loadLearn() {
   try { renderLearn(await getJSON('/api/learn')); }
   catch (e) { learnBox.textContent = 'Can\'t load learning status: ' + e.message; }
 }
-learnBtn.addEventListener('click', async () => {
-  if (!confirm('Teach rspamd that every message in the Spam folders is spam?')) return;
-  learnBtn.disabled = true;
-  try { renderLearn(await postJSON('/api/learn')); toast('Learning started'); }
-  catch (e) { toast('Failed: ' + e.message, true); learnBtn.disabled = false; }
+const learnAsk = {
+  spam: 'Teach rspamd that every message in the Spam folders is spam?',
+  ham: 'Teach rspamd that the messages in INBOX are not spam? Only the newest ones are read, ' +
+       'and messages the filter scored as spam or grayzone are skipped. Clean INBOX of spam first.',
+};
+for (const btn of learnBtns) btn.addEventListener('click', async () => {
+  if (!confirm(learnAsk[btn.dataset.kind])) return;
+  learnBtns.forEach(b => { b.disabled = true; });
+  try { renderLearn(await postJSON('/api/learn', {kind: btn.dataset.kind})); toast('Learning started'); }
+  catch (e) { toast('Failed: ' + e.message, true); learnBtns.forEach(b => { b.disabled = false; }); }
 });
 function stopAdmin() { clearInterval(adminTimer); adminTimer = null; }
 
@@ -1806,11 +1822,16 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
     </section>
     <section class="card">
       <h2>Bayes learning</h2>
-      <p class="muted small">Teaches rspamd's Bayes filter that every message in each account's Spam folder is
-      spam. The folder is only read, nothing is moved. Messages learned before, and the ones this filter moved
-      there itself, are skipped. Bayes starts scoring once it has learned enough spam <em>and</em> ham.</p>
+      <p class="muted small">Teaches rspamd's Bayes filter from each account's folders. <b>Spam folder</b>:
+      every message there is spam, except the ones this filter moved there itself. <b>INBOX</b>: the newest
+      messages there are ham, except the ones the filter scored as spam or grayzone (unless you marked them
+      as not spam). Folders are only read, nothing is moved, and messages learned before are skipped.
+      Bayes starts scoring once it has learned enough spam <em>and</em> ham.</p>
       <div class="bayes" id="bayes"></div>
-      <button class="btn" id="learn-btn">Learn from Spam folder</button>
+      <div class="row-btns">
+        <button class="btn learn-btn" data-kind="spam" data-label="Learn from Spam folder">Learn from Spam folder</button>
+        <button class="btn learn-btn" data-kind="ham" data-label="Learn from INBOX">Learn from INBOX</button>
+      </div>
       <div id="learn-status"></div>
     </section>
     <section class="card">

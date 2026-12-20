@@ -271,9 +271,10 @@ def learner(agent, monkeypatch):
     return learned
 
 
-def request_learn(db_path, account="test"):
+def request_learn(db_path, account="test", kind="spam"):
     with sqlite3.connect(db_path) as c:
-        return c.execute("INSERT INTO learn_requests (ts, account) VALUES ('t', ?)", (account,)).lastrowid
+        return c.execute("INSERT INTO learn_requests (ts, account, kind) VALUES ('t', ?, ?)",
+                         (account, kind)).lastrowid
 
 
 def learn_row(db_path, req_id):
@@ -305,6 +306,47 @@ def test_bulk_learn(agent, imap, scorer, learner, db_path):
     r = learn_row(db_path, req)
     assert (r["learned"], r["already"], r["skipped"]) == (0, 3, 0)
     assert len(learner) == 2
+
+
+def test_bulk_learn_inbox_as_ham(load_agent, imap, scorer, monkeypatch, db_path):
+    agent = load_agent(DRY_RUN="true")          # spam stays in INBOX, as on a dry-run account
+    learned = []
+    monkeypatch.setattr(agent, "learn_rspamd", lambda raw, kind: learned.append((kind, raw)) or "learned")
+    scores = scorer(agent)
+    scores.update({"Spammy": 20.0, "Unsure": 5.0, "Unsure but mine": 5.0})
+    imap.add("INBOX", make_msg("Ancient letter"), date=days_ago(30))     # older than the filter: never checked
+    for subject in ("Friend", "Spammy", "Unsure", "Unsure but mine"):
+        imap.add("INBOX", make_msg(subject))
+    imap.add("spam", make_msg("Seznam spam"))
+    agent.run_cycle()
+    with sqlite3.connect(db_path) as c:
+        c.execute("UPDATE logs SET marked = 'ham' WHERE subject = 'Unsure but mine'")
+
+    writes = len(imap.writes)
+    req = request_learn(db_path, kind="ham")
+    agent.process_learn_requests()
+    r = learn_row(db_path, req)
+    assert (r["status"], r["total"], r["learned"], r["already"], r["skipped"]) == ("done", 5, 3, 0, 2)
+    assert [k for k, _ in learned] == ["ham"] * 3
+    assert {x["subject"]: x["result"] for x in rows(db_path, "SELECT subject, result FROM learned")} == {
+        "Ancient letter": "learned", "Friend": "learned", "Unsure but mine": "learned",
+        "Spammy": "skipped (scored spam)", "Unsure": "skipped (scored grayzone)"}   # only INBOX, not spam
+
+    # Read-only: INBOX opened with EXAMINE, nothing written.
+    assert ("INBOX", True) in imap.selects
+    assert imap.writes[writes:] == []
+
+
+def test_bulk_learn_inbox_takes_newest(load_agent, imap, monkeypatch, db_path):
+    agent = load_agent(LEARN_INBOX_MAX="2")
+    learned = []
+    monkeypatch.setattr(agent, "learn_rspamd", lambda raw, kind: learned.append(raw) or "learned")
+    for subject in ("Oldest", "Middle", "Newest"):
+        imap.add("INBOX", make_msg(subject), date=days_ago(30))
+    req = request_learn(db_path, kind="ham")
+    agent.process_learn_requests()
+    assert learn_row(db_path, req)["total"] == 2
+    assert b"Oldest" not in b"".join(learned) and len(learned) == 2
 
 
 def test_bulk_learn_stops_when_rspamd_refuses(agent, imap, monkeypatch, db_path):

@@ -185,6 +185,23 @@ def test_learn_queues_one_request_per_account(web, db_path):
     assert info["bayes"] == {"spam": {"learns": 3, "min": 200}, "ham": {"learns": 0, "min": 200}}
 
 
+def test_learn_inbox_queues_ham(web, db_path):
+    _, client = web
+    add_log(db_path, account="seznam.cz")
+    assert client.post("/api/learn", json={"kind": "ham"}, headers=DASH).status_code == 202
+    assert db_rows(db_path, "SELECT account, kind FROM learn_requests") == [("seznam.cz", "ham")]
+    info = client.get("/api/learn").json()
+    assert info["accounts"][0]["kind"] == "ham" and info["busy"] is True
+    client.post("/api/learn", json={"kind": "spam"}, headers=DASH)   # one learn per account at a time
+    assert len(db_rows(db_path, "SELECT 1 FROM learn_requests")) == 1
+
+
+def test_learn_rejects_unknown_kind(web, db_path):
+    _, client = web
+    add_log(db_path, account="seznam.cz")
+    assert client.post("/api/learn", json={"kind": "eggs"}, headers=DASH).status_code == 422
+
+
 def test_learn_without_accounts(web):
     _, client = web
     assert client.post("/api/learn", headers=DASH).status_code == 409
@@ -196,7 +213,7 @@ def test_dashboard_empty(web):
     _, client = web
     r = client.get("/")
     assert r.status_code == 200 and "No messages today" in r.text
-    assert 'id="tab-admin"' in r.text and 'id="thr"' in r.text and 'id="learn-btn"' in r.text
+    assert 'id="tab-admin"' in r.text and 'id="thr"' in r.text and 'data-kind="ham"' in r.text
 
 
 def test_dashboard_without_schema(load_web):

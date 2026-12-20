@@ -1,5 +1,8 @@
 x-imap-agent: &imap-agent-base
-  build: ./agent
+  build:
+    context: ./agent
+    args:
+      APP_VERSION: ${APP_VERSION:-dev}   # set by ./deploy.sh
   restart: unless-stopped
   depends_on:
     - rspamd
@@ -72,7 +75,10 @@ services:
       - docker_api
 
   web-ui:
-    build: ./web
+    build:
+      context: ./web
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}   # set by ./deploy.sh
     restart: unless-stopped
     depends_on:
       - rspamd

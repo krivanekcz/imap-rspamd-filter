@@ -118,6 +118,21 @@ def test_bulk_learn_is_read_only(mailbox, live_agent, monkeypatch, db_path):
     assert mailbox.unseen("spam") == 3
 
 
+def test_learn_inbox_is_read_only(mailbox, live_agent, monkeypatch, db_path):
+    agent, _ = live_agent
+    learned = []
+    monkeypatch.setattr(agent, "learn_rspamd", lambda raw, kind: learned.append(kind) or "learned")
+    for i in range(3):
+        mailbox.add("INBOX", make_msg(f"Letter {i}"))
+    with sqlite3.connect(db_path) as c:
+        c.execute("INSERT INTO learn_requests (ts, account, kind) VALUES ('t', 'test', 'ham')")
+    agent.process_learn_requests()
+    with sqlite3.connect(db_path) as c:
+        assert c.execute("SELECT status, learned FROM learn_requests").fetchone() == ("done", 3)
+    assert learned == ["ham"] * 3
+    assert mailbox.unseen("INBOX") == 3 and len(mailbox.subjects("INBOX")) == 3
+
+
 def test_provider_spam_check_and_rescue(mailbox, live_agent, db_path):
     agent, scores = live_agent
     scores.update({"Order shipped": 0.5, "Cheap pills": 15.0})
