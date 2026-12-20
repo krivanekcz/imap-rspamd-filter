@@ -50,6 +50,14 @@ services:
       - .env.common
       - .env.ucet2
 
+  # Add a mailbox: copy a service like this one and give it its own env file.
+  # Until IMAP_USER and IMAP_PASSWORD are filled in, the agent only waits.
+  agent-ucet3:
+    <<: *imap-agent-base
+    env_file:
+      - .env.common
+      - .env.ucet3
+
   # Read-only-ish Docker API for the dashboard's Logs and Admin tabs: only
   # container list/inspect/logs and restart pass (see docker-proxy/haproxy.cfg).
   docker-proxy:

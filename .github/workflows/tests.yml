@@ -16,6 +16,7 @@ jobs:
             -Dgreenmail.users=user:pass@test.local -Dgreenmail.verbose=false
         ports:
           - 3993:3993
+          - 3143:3143
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,3 +45,4 @@ jobs:
         env:
           GREENMAIL_HOST: localhost
           GREENMAIL_PORT: "3993"
+          GREENMAIL_PLAIN_PORT: "3143"

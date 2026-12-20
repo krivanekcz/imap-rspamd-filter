@@ -3,9 +3,11 @@
 Run with tests/run.sh --integration, or set GREENMAIL_HOST (and optionally
 GREENMAIL_PORT, default 3993) to a GreenMail with user "user" / "pass".
 """
+import hashlib
 import imaplib
 import os
 import sqlite3
+import ssl
 import time
 
 import pytest
@@ -14,6 +16,7 @@ from fake_imap import make_msg
 
 HOST = os.getenv("GREENMAIL_HOST")
 PORT = int(os.getenv("GREENMAIL_PORT", "3993"))
+PLAIN_PORT = int(os.getenv("GREENMAIL_PLAIN_PORT", "3143"))
 
 pytestmark = [pytest.mark.integration,
               pytest.mark.skipif(not HOST, reason="GREENMAIL_HOST not set")]
@@ -56,11 +59,18 @@ def mailbox():
     conn.logout()
 
 
+def fingerprint():
+    """SHA-256 of GreenMail's self-signed certificate, as IMAP_TLS_FINGERPRINT wants it."""
+    der = ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate((HOST, PORT)))
+    return hashlib.sha256(der).hexdigest()
+
+
 @pytest.fixture
 def live_agent(load_agent, scorer):
     # "Spam" on purpose: the agent has to find the lowercase folder itself.
+    # GreenMail's certificate is self-signed, so it is pinned, as for a home server.
     agent = load_agent(IMAP_HOST=HOST, IMAP_PORT=PORT, IMAP_USER="user", IMAP_PASSWORD="pass",
-                       IMAP_SPAM_FOLDER="Spam")
+                       IMAP_SPAM_FOLDER="Spam", IMAP_TLS_FINGERPRINT=fingerprint())
     return agent, scorer(agent)
 
 
@@ -125,3 +135,29 @@ def test_provider_spam_check_and_rescue(mailbox, live_agent, db_path):
     assert mailbox.subjects("spam") == ["Cheap pills"]
     agent.run_cycle()
     assert sorted(scores.calls) == ["Cheap pills", "Order shipped"]   # nothing judged twice
+
+
+# ------------------------------------------------------------------ connection security
+
+def test_self_signed_certificate_is_refused(load_agent):
+    agent = load_agent(IMAP_HOST=HOST, IMAP_PORT=PORT, IMAP_USER="user", IMAP_PASSWORD="pass")
+    with pytest.raises(ssl.SSLCertVerificationError):
+        agent.imap_login()
+
+
+def test_wrong_pin_is_refused_before_login(load_agent):
+    agent = load_agent(IMAP_HOST=HOST, IMAP_PORT=PORT, IMAP_USER="user", IMAP_PASSWORD="pass",
+                       IMAP_TLS_FINGERPRINT="0" * 64)
+    with pytest.raises(ssl.SSLError, match="does not match"):
+        agent.imap_login()
+
+
+def test_plain_imap_and_spam_folder_auto(mailbox, load_agent, scorer, db_path):
+    """A home server without TLS, no spam folder configured: found by name."""
+    agent = load_agent(IMAP_HOST=HOST, IMAP_PORT=PLAIN_PORT, IMAP_SECURITY="plain", IMAP_USER="user",
+                       IMAP_PASSWORD="pass", IMAP_SPAM_FOLDER="")
+    scores = scorer(agent)
+    scores["Pills"] = 20.0
+    mailbox.add("INBOX", make_msg("Pills"))
+    agent.run_cycle()
+    assert agent.IMAP_SPAM == "spam" and mailbox.subjects("spam") == ["Pills"]

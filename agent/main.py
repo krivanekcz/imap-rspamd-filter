@@ -17,6 +17,7 @@ from email.message import Message
 from email.utils import parseaddr
 
 import requests
+import ssl
 
 __version__ = "1.0.0"  # keep in step with web/app.py
 
@@ -25,13 +26,41 @@ def _env_bool(name: str, default: str) -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
-IMAP_HOST = os.environ["IMAP_HOST"]
-IMAP_PORT = int(os.getenv("IMAP_PORT", "993"))
-IMAP_USER = os.environ["IMAP_USER"]
-IMAP_PASSWORD = os.environ["IMAP_PASSWORD"]
-IMAP_INBOX = os.getenv("IMAP_INBOX_FOLDER", "INBOX")
-IMAP_SPAM = os.getenv("IMAP_SPAM_FOLDER", "Spam")
-ACCOUNT_NAME = os.getenv("ACCOUNT_NAME", IMAP_USER)
+# Known providers. Every value can still be overridden by its IMAP_* variable.
+# spam "" = find it: the folder the server flags \Junk, else a usual name.
+PROVIDERS = {
+    # Gmail's top Received header is an internal "by 2002:..." hop naming no
+    # host, which rspamd scores HFILTER_HOSTNAME_UNKNOWN (+2.5) unless it is
+    # given the sender's IP; mx.google.com's hop below it gives that reliably.
+    "gmail": {"host": "imap.gmail.com", "port": 993, "security": "ssl", "spam": "",       # [Gmail]/Spam, localised
+              "pass_ip": True},
+    "seznam": {"host": "imap.seznam.cz", "port": 993, "security": "ssl", "spam": "spam"},
+    "yahoo": {"host": "imap.mail.yahoo.com", "port": 993, "security": "ssl", "spam": ""},  # "Bulk"
+    "icloud": {"host": "imap.mail.me.com", "port": 993, "security": "ssl", "spam": ""},    # "Junk"
+    "fastmail": {"host": "imap.fastmail.com", "port": 993, "security": "ssl", "spam": ""},
+    "custom": {"host": "", "port": None, "security": "", "spam": ""},
+}
+# Need OAuth2, which the agent doesn't do: say so instead of failing to log in.
+OAUTH_ONLY = {"outlook", "hotmail", "office365", "microsoft"}
+SECURITIES = ("ssl", "starttls", "plain")
+
+IMAP_PROVIDER = os.getenv("IMAP_PROVIDER", "custom").strip().lower() or "custom"
+_preset = PROVIDERS.get(IMAP_PROVIDER, PROVIDERS["custom"])
+IMAP_HOST = os.getenv("IMAP_HOST", "").strip() or _preset["host"]
+# ssl (implicit TLS, port 993) / starttls (port 143) / plain (no encryption).
+IMAP_SECURITY = (os.getenv("IMAP_SECURITY", "").strip().lower() or _preset["security"]
+                 or ("starttls" if os.getenv("IMAP_PORT", "").strip() == "143" else "ssl"))
+IMAP_PORT = int(os.getenv("IMAP_PORT", "").strip() or _preset["port"] or (993 if IMAP_SECURITY == "ssl" else 143))
+IMAP_USER = os.getenv("IMAP_USER", "").strip()
+IMAP_PASSWORD = os.getenv("IMAP_PASSWORD", "")
+IMAP_INBOX = os.getenv("IMAP_INBOX_FOLDER", "").strip() or "INBOX"
+IMAP_SPAM = os.getenv("IMAP_SPAM_FOLDER", _preset["spam"]).strip()
+# Certificates are checked against the system CAs; for a server with its own
+# CA give IMAP_CA_FILE, for a self-signed one pin its SHA-256 fingerprint.
+IMAP_TLS_VERIFY = os.getenv("IMAP_TLS_VERIFY", "true").strip().lower() in ("1", "true", "yes", "on")
+IMAP_CA_FILE = os.getenv("IMAP_CA_FILE", "").strip()
+IMAP_TLS_FINGERPRINT = re.sub(r"[^0-9a-f]", "", os.getenv("IMAP_TLS_FINGERPRINT", "").lower())
+ACCOUNT_NAME = os.getenv("ACCOUNT_NAME", "").strip() or IMAP_USER or "unconfigured"
 
 MOVE_CHECK_INTERVAL = 3  # seconds between checks for dashboard move requests
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "60"))
@@ -46,7 +75,7 @@ INITIAL_SCAN_DAYS = int(os.getenv("INITIAL_SCAN_DAYS", "1"))
 # first Received header (top-down) whose sending IP is public and not listed
 # in TRUSTED_RELAYS. Only enable this once TRUSTED_RELAYS covers every public
 # hop inside your mail provider, otherwise SPF/RBL checks hit the wrong IP.
-RSPAMD_PASS_IP = _env_bool("RSPAMD_PASS_IP", "false")
+RSPAMD_PASS_IP = _env_bool("RSPAMD_PASS_IP", "true" if _preset.get("pass_ip") else "false")
 TRUSTED_RELAYS = [
     ipaddress.ip_network(n.strip(), strict=False)
     for n in os.getenv("TRUSTED_RELAYS", "").split(",")
@@ -84,6 +113,10 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 
 class TransientError(Exception):
     """Failure that should stop the current batch and be retried next cycle."""
+
+
+class LoginRefused(Exception):
+    """The server rejected the user/password; logged once, then retried with back-off."""
 
 
 # --------------------------------------------------------------------------- DB
@@ -642,6 +675,7 @@ def move_message(conn: imaplib.IMAP4, uid: int, dest: str) -> None:
 
 _LIST_RE = re.compile(r'^\((?P<flags>[^)]*)\) (?P<delim>"(?:[^"\\]|\\.)*"|NIL) (?P<name>.+)$')
 _spam_resolved = False
+_SPAM_NAMES = ("spam", "junk", "junk e-mail", "junk email", "bulk", "bulk mail")
 
 
 def _unquote(name: str) -> str:
@@ -655,7 +689,9 @@ def resolve_spam_folder(conn: imaplib.IMAP4) -> None:
 
     IMAP names are case-sensitive, so 'Spam' fails where the server has 'spam'.
     Fall back to a case-insensitive match, then to the folder the server marks
-    as \\Junk, and say so in the log.
+    as \\Junk, and say so in the log. With no name configured (Gmail's is
+    '[Gmail]/Spam', translated with the account language) \\Junk comes first,
+    then the usual names.
     """
     global IMAP_SPAM, LEARN_SPAM_FOLDER, _spam_resolved
     if _spam_resolved:
@@ -668,28 +704,120 @@ def resolve_spam_folder(conn: imaplib.IMAP4) -> None:
         m = _LIST_RE.match(item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item))
         if m:
             folders[_unquote(m.group("name"))] = m.group("flags").lower()
-    _spam_resolved = True
-    if IMAP_SPAM in folders:
+    selectable = {n: f for n, f in folders.items() if "\\noselect" not in f}
+    junk = next((n for n, f in selectable.items() if "\\junk" in f), None)
+    if not IMAP_SPAM:
+        match = junk or next((n for want in _SPAM_NAMES for n in selectable if n.lower() == want), None)
+        if match is None:
+            raise TransientError("no spam folder found (none is flagged \\Junk): set IMAP_SPAM_FOLDER")
+        log.info("Spam folder: %r", match)
+    elif IMAP_SPAM in folders:
+        _spam_resolved = True
         return
-    match = next((n for n in folders if n.lower() == IMAP_SPAM.lower()), None) \
-        or next((n for n, f in folders.items() if "\\junk" in f), None)
-    if match:
-        log.warning("Spam folder %r does not exist; using %r (set IMAP_SPAM_FOLDER=%s)", IMAP_SPAM, match, match)
-        if LEARN_SPAM_FOLDER == IMAP_SPAM:
-            LEARN_SPAM_FOLDER = match
-        IMAP_SPAM = match
     else:
-        log.error("Spam folder %r does not exist and the server marks no folder as Junk", IMAP_SPAM)
+        match = next((n for n in selectable if n.lower() == IMAP_SPAM.lower()), None) or junk
+        if match:
+            log.warning("Spam folder %r does not exist; using %r (set IMAP_SPAM_FOLDER=%s)", IMAP_SPAM, match, match)
+        else:
+            log.error("Spam folder %r does not exist and the server marks no folder as Junk", IMAP_SPAM)
+            _spam_resolved = True
+            return
+    _spam_resolved = True
+    if LEARN_SPAM_FOLDER == IMAP_SPAM:
+        LEARN_SPAM_FOLDER = match
+    IMAP_SPAM = match
+
+
+def config_errors() -> list[str]:
+    """What keeps this account from running; the agent waits instead of crash-looping."""
+    errors = []
+    if IMAP_PROVIDER in OAUTH_ONLY:
+        errors.append(f"IMAP_PROVIDER={IMAP_PROVIDER}: Microsoft mailboxes only accept OAuth2 sign-in, "
+                      "which this agent doesn't support")
+    elif IMAP_PROVIDER not in PROVIDERS:
+        errors.append(f"IMAP_PROVIDER={IMAP_PROVIDER} is unknown (known: {', '.join(PROVIDERS)})")
+    if not IMAP_HOST:
+        errors.append("IMAP_HOST is not set (needed with IMAP_PROVIDER=custom)")
+    if IMAP_SECURITY not in SECURITIES:
+        errors.append(f"IMAP_SECURITY={IMAP_SECURITY} is unknown (use {', '.join(SECURITIES)})")
+    if not IMAP_USER or not IMAP_PASSWORD:
+        errors.append("IMAP_USER and IMAP_PASSWORD must be set")
+    if IMAP_TLS_FINGERPRINT and len(IMAP_TLS_FINGERPRINT) != 64:
+        errors.append("IMAP_TLS_FINGERPRINT must be a SHA-256 fingerprint (64 hex digits)")
+    return errors
+
+
+def tls_context() -> ssl.SSLContext:
+    if IMAP_TLS_FINGERPRINT or not IMAP_TLS_VERIFY:
+        # Pinned (checked after the handshake) or checking explicitly turned off.
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context(cafile=IMAP_CA_FILE or None)
+
+
+def _check_pin(conn: imaplib.IMAP4) -> None:
+    if not IMAP_TLS_FINGERPRINT:
+        return
+    cert = conn.sock.getpeercert(binary_form=True)
+    got = hashlib.sha256(cert or b"").hexdigest()
+    if got != IMAP_TLS_FINGERPRINT:
+        conn.shutdown()
+        raise ssl.SSLError(f"{IMAP_HOST} certificate fingerprint {got} does not match IMAP_TLS_FINGERPRINT")
+
+
+def imap_connect() -> imaplib.IMAP4:
+    """Connected and, unless plain, encrypted; nothing is sent before the certificate is checked."""
+    if IMAP_SECURITY == "ssl":
+        conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, ssl_context=tls_context())
+    else:
+        conn = imaplib.IMAP4(IMAP_HOST, IMAP_PORT)
+        if IMAP_SECURITY == "starttls":
+            conn.starttls(ssl_context=tls_context())
+    if IMAP_SECURITY != "plain":
+        _check_pin(conn)
+    return conn
+
+
+# Failed logins back off (5 min doubling to an hour): providers lock accounts
+# that keep failing, and a wrong password won't fix itself within a minute.
+LOGIN_BACKOFF_MIN, LOGIN_BACKOFF_MAX = 300, 3600
+_login_retry_at = 0.0
+_login_backoff = 0
+
+
+def _login_hint(reason: str) -> str:
+    if "application-specific password" in reason.lower():
+        return " (Gmail wants an app password, not the account password: Google account > Security > App passwords)"
+    return ""
 
 
 def imap_login() -> imaplib.IMAP4:
-    conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
-    conn.login(IMAP_USER, IMAP_PASSWORD)
+    global _login_retry_at, _login_backoff
+    if time.time() < _login_retry_at:
+        raise LoginRefused("waiting after a refused login")
+    conn = imap_connect()
+    try:
+        conn.login(IMAP_USER, IMAP_PASSWORD)
+    except imaplib.IMAP4.error as exc:
+        conn.shutdown()
+        reason = exc.args[0].decode("utf-8", "replace") if exc.args and isinstance(exc.args[0], bytes) else str(exc)
+        _login_backoff = min(max(_login_backoff * 2, LOGIN_BACKOFF_MIN), LOGIN_BACKOFF_MAX)
+        _login_retry_at = time.time() + _login_backoff
+        log.error("Login as %s refused: %s%s. Next try in %d min.",
+                  IMAP_USER, reason, _login_hint(reason), _login_backoff // 60)
+        raise LoginRefused(reason) from None
+    _login_backoff, _login_retry_at = 0, 0.0
     # Servers often advertise MOVE/UIDPLUS only after authentication.
     typ, data = conn.capability()
     if typ == "OK" and data and data[-1]:
         conn.capabilities = tuple(data[-1].decode().upper().split())
-    resolve_spam_folder(conn)
+    try:
+        resolve_spam_folder(conn)
+    except Exception:
+        conn.logout()
+        raise
     return conn
 
 
@@ -859,6 +987,9 @@ def process_learn_requests() -> None:
         _learn_update(req_id, status="running")
         try:
             status, result = bulk_learn_spam(req_id)
+        except LoginRefused:
+            _learn_update(req_id, status="pending")  # retried once a login works
+            raise
         except (imaplib.IMAP4.abort, OSError) as exc:
             _learn_update(req_id, status="pending")  # connection trouble: retry shortly
             raise TransientError(f"bulk learn #{req_id} interrupted: {exc}") from exc
@@ -1059,20 +1190,40 @@ def backfill_origin() -> None:
 
 
 def main() -> None:
+    errors = config_errors()
+    if errors:
+        # Waiting (rather than exiting) keeps "restart: unless-stopped" from
+        # looping; fix the env file and recreate the container.
+        while True:
+            for err in errors:
+                log.error("Not configured: %s", err)
+            log.error("Waiting; fix the account's env file, then: docker compose up -d <service>")
+            time.sleep(3600)
     init_db()
+    tls = ("no TLS" if IMAP_SECURITY == "plain" else
+           IMAP_SECURITY + (", pinned cert" if IMAP_TLS_FINGERPRINT else
+                            "" if IMAP_TLS_VERIFY else ", cert NOT verified"))
     log.info(
-        "Started imap-agent v%s (host=%s, inbox=%s, spam=%s, spam_check=%s, rescue=%s, dry_run=%s, pass_ip=%s, "
-        "learn=%s)",
-        __version__, IMAP_HOST, IMAP_INBOX, IMAP_SPAM, SPAM_CHECK_ENABLED, RESCUE_WHITELISTED, DRY_RUN,
+        "Started imap-agent v%s (provider=%s, host=%s:%d %s, inbox=%s, spam=%s, spam_check=%s, rescue=%s, "
+        "dry_run=%s, pass_ip=%s, learn=%s)",
+        __version__, IMAP_PROVIDER, IMAP_HOST, IMAP_PORT, tls, IMAP_INBOX, IMAP_SPAM or "(auto)",
+        SPAM_CHECK_ENABLED, RESCUE_WHITELISTED, DRY_RUN,
         RSPAMD_PASS_IP,
         f"spam:{LEARN_SPAM_FOLDER or '-'} ham:{LEARN_HAM_FOLDER or '-'}" if LEARN_ENABLED else "off",
     )
+    if IMAP_SECURITY == "plain":
+        log.warning("IMAP_SECURITY=plain: the password and mail cross the network unencrypted")
+    elif not IMAP_TLS_VERIFY and not IMAP_TLS_FINGERPRINT:
+        log.warning("IMAP_TLS_VERIFY=false: anyone on the network path could pose as %s; "
+                    "prefer IMAP_TLS_FINGERPRINT", IMAP_HOST)
     if LEARN_ENABLED and not RSPAMD_ENABLE_PASSWORD:
         log.warning("LEARN_ENABLED but RSPAMD_ENABLE_PASSWORD is empty: rspamd will refuse to learn")
 
     while True:
         try:
             run_cycle()
+        except LoginRefused:
+            pass   # logged where it happened
         except Exception as exc:
             log.exception("Error in poll cycle: %s", exc)
         # Between cycles, pick up moves requested from the dashboard quickly.
@@ -1080,10 +1231,14 @@ def main() -> None:
         while time.time() < deadline:
             try:
                 process_move_requests()
+            except LoginRefused:
+                pass
             except Exception as exc:
                 log.error("Dashboard moves: %s (will retry)", exc)
             try:
                 process_learn_requests()
+            except LoginRefused:
+                pass
             except Exception as exc:
                 log.error("Dashboard learning: %s (will retry)", exc)
             time.sleep(MOVE_CHECK_INTERVAL)

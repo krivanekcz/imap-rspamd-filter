@@ -55,12 +55,17 @@ def db_path(tmp_path):
 
 @pytest.fixture
 def load_agent(monkeypatch, db_path):
-    """load_agent(**env) -> a freshly imported agent module with its DB initialised."""
+    """load_agent(**env) -> a freshly imported agent module with its DB initialised.
+
+    A value of None unsets that variable."""
     def load(init: bool = True, **env):
         for key in _CLEAR:
             monkeypatch.delenv(key, raising=False)
         for key, value in {**AGENT_ENV, "DB_PATH": db_path, **env}.items():
-            monkeypatch.setenv(key, str(value))
+            if value is None:       # None: the variable is not set at all
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, str(value))
         mod = load_module(ROOT / "agent" / "main.py", "agent_main")
         if init:
             mod.init_db()

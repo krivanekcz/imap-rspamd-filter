@@ -32,10 +32,6 @@ shows the decisions.
 2. **`.env.common`** (shared by all agents):
 
    ```ini
-   IMAP_HOST=imap.example.org
-   IMAP_PORT=993
-   IMAP_INBOX_FOLDER=INBOX
-   IMAP_SPAM_FOLDER=spam                   # case-sensitive: seznam.cz uses "spam"
    POLL_INTERVAL=60
    SPAM_THRESHOLD=8.0
    HAM_THRESHOLD=2.0
@@ -43,7 +39,19 @@ shows the decisions.
    RSPAMD_ENABLE_PASSWORD=enable-password   # needed for learning
    ```
 
-3. **`.env.<account>`** per mailbox: `ACCOUNT_NAME`, `IMAP_USER`, `IMAP_PASSWORD`.
+3. **`.env.<account>`** per mailbox, one `agent-*` service each in
+   `docker-compose.yml` (see [Mail providers](#mail-providers)):
+
+   ```ini
+   IMAP_PROVIDER=gmail          # or seznam, yahoo, icloud, fastmail, custom
+   ACCOUNT_NAME=gmail.com       # how the dashboard names the mailbox
+   IMAP_USER=someone@gmail.com
+   IMAP_PASSWORD=app-password
+   ```
+
+   Any setting from `.env.common` can be overridden here, e.g. `DRY_RUN=true`
+   for a new mailbox. An agent whose user or password is still empty only
+   logs what is missing and waits.
 
 4. **`.env.web`**:
 
@@ -146,14 +154,66 @@ tests/run.sh -k threshold     # extra arguments go to pytest
 GitHub Actions runs everything, the integration tests included, on every
 push and pull request (`.github/workflows/tests.yml`).
 
+## Mail providers
+
+`IMAP_PROVIDER` fills in the server; each value can still be set by hand.
+
+| Provider | Server | Spam folder | Password |
+|---|---|---|---|
+| `gmail` | imap.gmail.com:993 | `[Gmail]/Spam` (found by its \Junk flag, whatever the account language) | App password: needs 2-Step Verification, then Google account → Security → App passwords |
+| `seznam` | imap.seznam.cz:993 | `spam` | Account password |
+| `yahoo` | imap.mail.yahoo.com:993 | found (`Bulk`) | App password |
+| `icloud` | imap.mail.me.com:993 | found (`Junk`) | App-specific password |
+| `fastmail` | imap.fastmail.com:993 | found (`Spam`) | App password |
+| `custom` | `IMAP_HOST` (required) | found | Whatever the server takes |
+
+Outlook.com, Hotmail and Microsoft 365 accept only OAuth2 sign-in, which the
+agent doesn't do; it says so in its log instead of trying.
+
+Gmail notes: Gmail already filters spam itself, so the agent mostly catches
+what Gmail let through. Gmail deletes messages in Spam after 30 days.
+With `gmail`, `RSPAMD_PASS_IP` defaults to `true`: Gmail's topmost `Received`
+header is an internal hop naming no host, so without the sender's IP rspamd
+adds `HFILTER_HOSTNAME_UNKNOWN` (+2.5) to every message. The hop from
+mx.google.com below it reliably names the real sender.
+
+### Own server (custom)
+
+```ini
+IMAP_PROVIDER=custom
+IMAP_HOST=mail.home.lan
+IMAP_PORT=993                   # 143 implies STARTTLS
+IMAP_SECURITY=ssl               # ssl, starttls or plain
+IMAP_TLS_FINGERPRINT=AB:CD:...  # self-signed certificate: pin it
+```
+
+The certificate is always checked: against the system CAs, against
+`IMAP_CA_FILE` (a CA bundle mounted into the container) if set, or against
+`IMAP_TLS_FINGERPRINT`. Get the fingerprint with
+
+```sh
+openssl s_client -connect mail.home.lan:993 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+```
+
+`IMAP_TLS_VERIFY=false` skips the check and `IMAP_SECURITY=plain` sends the
+password unencrypted; both are logged as warnings and only belong on a
+network you trust. If the server passes mail through its own public relays,
+list them in `TRUSTED_RELAYS` (see below).
+
 ## Agent settings
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `IMAP_PROVIDER` | `custom` | Preset for the next four, see [Mail providers](#mail-providers) |
+| `IMAP_HOST` / `IMAP_PORT` | preset / `993` (`143` for STARTTLS or plain) | IMAP server |
+| `IMAP_SECURITY` | preset / `ssl` (`starttls` on port 143) | `ssl`, `starttls` or `plain` |
+| `IMAP_SPAM_FOLDER` | preset / found | Case-sensitive. Empty: the folder the server flags \Junk, else one named Spam, Junk or Bulk |
+| `IMAP_INBOX_FOLDER` | `INBOX` | |
+| `IMAP_TLS_VERIFY` / `IMAP_CA_FILE` / `IMAP_TLS_FINGERPRINT` | `true` / system CAs / none | How the server certificate is checked |
 | `DRY_RUN` | `true` | Score and log only, never move mail |
 | `SPAM_THRESHOLD` / `HAM_THRESHOLD` | `8.0` / `2.0` | Score ≥ spam threshold is moved; between the two is logged as GRAYZONE. The spam threshold is only the initial default: once set from the dashboard's Admin tab, that value wins |
 | `INITIAL_SCAN_DAYS` | `1` | On first start, or when the server resets UIDVALIDITY, also check messages from this many days back |
-| `RSPAMD_PASS_IP` | `false` | Pass the sender's IP and HELO (from `Received` headers) to rspamd so SPF and IP blocklists work. See below |
+| `RSPAMD_PASS_IP` | `false` (`true` for `gmail`) | Pass the sender's IP and HELO (from `Received` headers) to rspamd so SPF and IP blocklists work. See below |
 | `TRUSTED_RELAYS` | empty | Comma-separated CIDRs of your provider's own public relays, skipped when looking for the sender's IP |
 | `LEARN_ENABLED` | `false` | Train rspamd Bayes from folders |
 | `LEARN_SPAM_FOLDER` | `$IMAP_SPAM_FOLDER` | New messages here are learned as spam, except the ones this filter moved itself |
