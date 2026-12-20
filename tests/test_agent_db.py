@@ -132,3 +132,19 @@ def test_restart_requeues_running_learn(load_agent, db_path):
     load_agent()
     with sqlite3.connect(db_path) as c:
         assert dict(c.execute("SELECT account, status FROM learn_requests")) == {"test": "pending", "other": "running"}
+
+
+def test_marked_backfilled_from_done_mark_requests(load_agent, db_path):
+    load_agent()
+    with sqlite3.connect(db_path) as c:
+        c.execute("ALTER TABLE logs DROP COLUMN marked")
+        for i in (1, 2, 3):
+            c.execute("INSERT INTO logs (id, ts, account, uid, score, decision, dry_run) "
+                      "VALUES (?, 't', 'test', ?, 1.0, 'HAM', 0)", (i, str(i)))
+        c.executemany("INSERT INTO move_requests (ts, account, log_id, target, learn, status) "
+                      "VALUES ('t', 'test', ?, ?, ?, ?)",
+                      [(1, "inbox", "ham", "done"), (1, "spam", "spam", "done"),   # last one wins
+                       (2, "spam", "spam", "failed"), (3, "spam", None, "done")])
+    load_agent()
+    with sqlite3.connect(db_path) as c:
+        assert c.execute("SELECT id, marked FROM logs ORDER BY id").fetchall() == [(1, "spam"), (2, None), (3, None)]

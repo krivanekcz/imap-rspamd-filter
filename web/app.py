@@ -897,24 +897,30 @@ def folder_badge(folder: str, pending: str | None = None) -> str:
 
 
 def message_html(r) -> str:
-    decision = r["decision"]
+    marked = r["marked"] if "marked" in r.keys() else None
+    decision = marked.upper() if marked else r["decision"]
     cls = VERDICT_CLASS.get(decision, "gray")
     tags = [folder_badge(r["folder"], r["pending_move"])]
+    if marked:
+        # The user's verdict replaces rspamd's, and with it the warnings about it.
+        tags.append(f"<span class='tag mark' title='Marked by you; rspamd scored it as {e(r['decision'])}'>"
+                    f"marked {'spam' if marked == 'spam' else 'not spam'}</span>")
+        r = {**dict(r), "found_in": None, "decision": decision}
     if r["dry_run"]:
         tags.append("<span class='tag'>dry run</span>")
     found_in = r["found_in"] if "found_in" in r.keys() else None
     if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"] \
-            and found_in != "spam":
+            and found_in != "spam" and not marked:
         tags.append("<span class='tag warn' title='Scored as spam but still in INBOX'>not moved</span>")
     if found_in == "spam":
         if "rescued" in r.keys() and r["rescued"]:
-            tags.append("<span class='tag ok' title='Whitelisted sender: moved back from Spam "
+            tags.append("<span class='tag ok found' title='Whitelisted sender: moved back from Spam "
                         "automatically'>rescued</span>")
         elif decision == "HAM" and r["folder"] == "spam":
-            tags.append("<span class='tag warn' title='The mail provider put this in Spam, "
+            tags.append("<span class='tag warn found' title='The mail provider put this in Spam, "
                         "but rspamd scores it as ham'>likely not spam</span>")
         else:
-            tags.append("<span class='tag' title='Put in Spam by the mail provider'>provider spam</span>")
+            tags.append("<span class='tag found' title='Put in Spam by the mail provider'>provider spam</span>")
     addr, domain = sender_parts(r["sender"])
     menu = (
         f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
@@ -1267,6 +1273,18 @@ function setFolderBadge(card, folder, moving) {
   if (!moving) card.dataset.folder = folder;
 }
 
+function setMarked(card, kind) {
+  // Show the user's verdict in place of rspamd's, as the page does after a reload.
+  const verdict = kind === 'spam' ? 'spam' : 'ham';
+  const pill = card.querySelector('.pill');
+  pill.className = 'pill ' + verdict; pill.textContent = verdict.toUpperCase();
+  card.classList.remove('spam', 'ham', 'gray'); card.classList.add(verdict);
+  card.querySelectorAll('.tag.found, .tag.warn, .tag.mark').forEach(t => t.remove());
+  const tag = document.createElement('span'); tag.className = 'tag mark';
+  tag.title = 'Marked by you'; tag.textContent = kind === 'spam' ? 'marked spam' : 'marked not spam';
+  card.querySelector('.fold').after(tag);
+}
+
 async function followMove(move, card) {
   const where = move.target === 'spam' ? 'Spam' : 'INBOX';
   const what = move.learn ? `Marked as ${move.learn === 'spam' ? 'spam' : 'not spam'}` : null;
@@ -1280,6 +1298,7 @@ async function followMove(move, card) {
       try { m = await getJSON(`/api/moves/${move.id}`); } catch (e) { continue; }
       if (m.status === 'pending') continue;
       setFolderBadge(card, m.folder, false);
+      if (what && m.status === 'done') setMarked(card, move.learn);
       if (what) toast(m.status === 'done' ? `${what}: ${m.result}` : `Not marked: ${m.result}`, m.status !== 'done');
       else if (m.status === 'done') toast(`Message moved to ${where}`);
       else toast(`Not moved: ${m.result}`, m.status === 'failed');
@@ -1635,18 +1654,20 @@ def dashboard(request: Request, period: str = "today"):
         period = "today"
     zone = local_zone(request.cookies.get("tz"))
     where, args = period_where(period_bounds(period, datetime.now(zone)))
+    have = {c["name"] for c in query("PRAGMA table_info(logs)")}
+    # The user's mark overrides rspamd's verdict in every count.
+    verdict = "COALESCE(UPPER(marked), decision)" if "marked" in have else "decision"
     stats = query_args(f"""
-        SELECT account, decision, SUM(dry_run = 0) AS live, SUM(dry_run = 1) AS dry,
+        SELECT account, {verdict} AS decision, SUM(dry_run = 0) AS live, SUM(dry_run = 1) AS dry,
                SUM(moved) AS moved, COUNT(*) AS cnt
         FROM logs
         {where}
-        GROUP BY account, decision
-        ORDER BY account, decision
+        GROUP BY account, {verdict}
+        ORDER BY account, {verdict}
     """, args)
-    have = {c["name"] for c in query("PRAGMA table_info(logs)")}
     extra = "".join(
         f", {col}" if col in have else f", NULL AS {col}"
-        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued")
+        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued", "marked")
     )
     folder = "COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END)" if "folder" in have \
         else "CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END"
@@ -1664,7 +1685,7 @@ def dashboard(request: Request, period: str = "today"):
     and_ = f"{where} AND" if where else "WHERE"
     likely_ham = query_args(f"""
         SELECT COUNT(*) AS n FROM logs
-        {and_} found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'
+        {and_} found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'{" AND marked IS NULL" if "marked" in have else ""}
     """, args)[0]["n"] if "found_in" in have else 0
     rescued = query_args(f"SELECT COUNT(*) AS n FROM logs {and_} rescued = 1",
                          args)[0]["n"] if "rescued" in have else 0

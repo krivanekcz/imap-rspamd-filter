@@ -400,3 +400,24 @@ def test_dashboard_uses_browser_time_zone(web, db_path):
     assert f'data-tz="{PRAGUE}"' in client.get("/").text
     client.cookies.set("tz", "Not/AZone")
     assert 'data-tz="UTC"' in client.get("/").text
+
+
+def test_marked_message_shows_the_users_verdict(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Sneaky", decision="HAM", score=1.0, folder="spam", found_in="spam", marked="spam")
+    add_log(db_path, subject="Unsure", decision="HAM", score=1.0, folder="spam", found_in="spam")
+    page = client.get("/").text
+    card = page[page.index("Sneaky") - 1500:page.index("Sneaky")]
+    card = card[card.rindex("<article"):]
+    assert "pill spam'>SPAM<" in card and "marked spam</span>" in card
+    assert "likely not spam" not in card and "provider spam" not in card
+    # Counted as spam, and no longer as ham in the Spam folder (only the unmarked one is).
+    assert "1 in Spam folder" in page
+
+
+def test_marked_not_spam_counts_as_ham(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Friend", decision="SPAM", score=12, moved=1, folder="inbox", marked="ham")
+    page = client.get("/").text
+    assert "marked not spam</span>" in page and "pill ham'>HAM<" in page
+    assert "not moved</span>" not in page

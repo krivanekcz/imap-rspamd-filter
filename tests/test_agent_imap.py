@@ -362,6 +362,7 @@ def test_mark_spam_learns_and_moves(agent, imap, scorer, marker, db_path):
     assert imap.subjects("spam") == ["Promo"] and logs(db_path)["Promo"]["folder"] == "spam"
     (row,) = rows(db_path, "SELECT kind, folder, subject, result FROM learned")
     assert dict(row) == {"kind": "spam", "folder": "INBOX", "subject": "Promo", "result": "marked: learned"}
+    assert logs(db_path)["Promo"]["marked"] == "spam"
 
 
 def test_mark_ham_already_in_inbox_only_learns(agent, imap, scorer, marker, db_path):
@@ -397,6 +398,7 @@ def test_mark_refused_by_rspamd_does_not_move(agent, imap, scorer, marker, db_pa
     status, result = move_result(db_path, req)
     assert status == "failed" and "message too short" in result
     assert imap.subjects("spam") == [] and logs(db_path)["Promo"]["folder"] == "inbox"
+    assert logs(db_path)["Promo"]["marked"] is None
 
 
 def test_mark_in_dry_run_learns_without_moving(load_agent, imap, scorer, marker, db_path):

@@ -155,6 +155,7 @@ def init_db() -> None:
         # Moved from spam back to INBOX by the filter (whitelisted sender).
         if "rescued" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN rescued INTEGER NOT NULL DEFAULT 0")
+        # The user's own verdict from the dashboard ('spam'/'ham'), over rspamd's.
         # Moves the dashboard asks for; the agent of that account carries them out.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS move_requests (
@@ -172,6 +173,16 @@ def init_db() -> None:
         # Marked as spam/ham in the dashboard: learn it as that before moving.
         if "learn" not in {r[1] for r in conn.execute("PRAGMA table_info(move_requests)")}:
             conn.execute("ALTER TABLE move_requests ADD COLUMN learn TEXT")
+        if "marked" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN marked TEXT")
+            # Marks made before the column existed: the last one that went through.
+            conn.execute("""
+                UPDATE logs SET marked = (
+                    SELECT r.learn FROM move_requests r
+                    WHERE r.log_id = logs.id AND r.learn IS NOT NULL AND r.status = 'done'
+                    ORDER BY r.id DESC LIMIT 1)
+                WHERE id IN (SELECT log_id FROM move_requests WHERE learn IS NOT NULL AND status = 'done')
+            """)
         # Bulk Bayes learning the dashboard asks for, one request per account.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS learn_requests (
@@ -713,6 +724,8 @@ def _learn_marked(row: sqlite3.Row, folder: str, uidvalidity: int, uid: int, raw
     log_learned(_folder_name(folder), uidvalidity, uid, kind, message_from_bytes(raw), f"marked: {result}")
     if result.startswith("skipped"):
         raise ValueError(f"rspamd didn't learn it: {result}")
+    with db() as dbc:
+        dbc.execute("UPDATE logs SET marked = ? WHERE id = ?", (kind, row["log_id"]))
     return f"learned as {kind}" if result == "learned" else f"{result} as {kind}"
 
 
