@@ -135,9 +135,12 @@ def period_bounds(period: str, now: datetime) -> tuple[str | None, str | None]:
     return utc(start), utc(end)
 
 
-def period_where(bounds: tuple[str | None, str | None]) -> tuple[str, tuple]:
+def period_where(bounds: tuple[str | None, str | None], account: str = "") -> tuple[str, tuple]:
     start, end = bounds
     conds, args = [], []
+    if account:
+        conds.append("account = ?")
+        args.append(account)
     if start:
         conds.append("ts >= ?")
         args.append(start)
@@ -147,13 +150,28 @@ def period_where(bounds: tuple[str | None, str | None]) -> tuple[str, tuple]:
     return ("WHERE " + " AND ".join(conds)) if conds else "", tuple(args)
 
 
-def periods_html(current: str) -> str:
-    links = "".join(
-        f"<a class='fchip on' href='?period={key}#overview' aria-current='page'>{e(label)}</a>" if key == current
-        else f"<a class='fchip' href='?period={key}#overview'>{e(label)}</a>"
-        for key, label in PERIODS.items()
-    )
+def overview_url(period: str, account: str) -> str:
+    query = urllib.parse.urlencode({"period": period, **({"account": account} if account else {})})
+    return f"?{query}#overview"
+
+
+def _chip(label: str, href: str, on: bool) -> str:
+    current = " aria-current='page'" if on else ""
+    return f"<a class='fchip{' on' if on else ''}' href='{e(href)}'{current}>{e(label)}</a>"
+
+
+def periods_html(current: str, account: str = "") -> str:
+    links = "".join(_chip(label, overview_url(key, account), key == current) for key, label in PERIODS.items())
     return f"<nav class='periods' aria-label='Time period'>{links}</nav>"
+
+
+def accounts_nav_html(accounts: list[str], current: str, period: str) -> str:
+    """One chip per mailbox; nothing to choose from with a single one."""
+    if len(accounts) < 2 and not current:
+        return ""
+    links = _chip("All accounts", overview_url(period, ""), not current) + "".join(
+        _chip(a, overview_url(period, a), a == current) for a in accounts)
+    return f"<nav class='periods accounts-nav' aria-label='Account'>{links}</nav>"
 
 
 def get_rspamd_stat():
@@ -798,7 +816,7 @@ def summary_html(stats: list, likely_ham: int = 0, rescued: int = 0) -> str:
     ]) + "</section>"
 
 
-def accounts_html(stats: list) -> str:
+def accounts_html(stats: list, period: str = "today", current: str = "") -> str:
     accounts: dict[str, dict] = {}
     for r in stats:
         a = accounts.setdefault(r["account"], {"live": 0, "dry": 0, "moved": 0})
@@ -817,7 +835,9 @@ def accounts_html(stats: list) -> str:
         )
         cards.append(f"""
         <div class='account'>
-          <div class='row'><span class='name'>{e(name)}</span><span class='muted'>{total} checked</span></div>
+          <div class='row'><a class='name' href='{e(overview_url(period, "" if name == current else name))}'
+            title='{"Show all accounts" if name == current else "Show only this account"}'>{e(name)}</a>
+            <span class='muted'>{total} checked</span></div>
           <div class='bar'>{bar}</div>
           <div class='legend'>
             <span><i class='dot spam'></i>Spam {a.get('SPAM', 0)}</span>
@@ -1140,6 +1160,8 @@ code { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; font-size
 .periods { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 1px; }
 .periods::-webkit-scrollbar { display: none; }
 .periods .fchip { flex: none; text-decoration: none; font-size: 0.8rem; padding: 6px 12px; }
+.accounts-nav { margin-top: 8px; }
+.account a.name { color: inherit; text-decoration: none; }
 h2 .count { text-transform: none; letter-spacing: 0; font-weight: 500; margin-left: 4px; }
 .toggle { font-size: 0.8rem; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
 .logview { background: #050506; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px;
@@ -1649,11 +1671,14 @@ showTab();
 
 
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])
-def dashboard(request: Request, period: str = "today"):
+def dashboard(request: Request, period: str = "today", account: str = ""):
     if period not in PERIODS:
         period = "today"
+    accounts = _accounts()
+    if account not in accounts:
+        account = ""
     zone = local_zone(request.cookies.get("tz"))
-    where, args = period_where(period_bounds(period, datetime.now(zone)))
+    where, args = period_where(period_bounds(period, datetime.now(zone)), account)
     have = {c["name"] for c in query("PRAGMA table_info(logs)")}
     # The user's mark overrides rspamd's verdict in every count.
     verdict = "COALESCE(UPPER(marked), decision)" if "marked" in have else "decision"
@@ -1699,7 +1724,9 @@ def dashboard(request: Request, period: str = "today"):
     """, args)
     status_cls, rspamd_body = rspamd_html(get_rspamd_stat())
     label = PERIODS[period].replace("Y'day", "Yesterday")
-    span = " yet" if period == "total" else " " + label.lower()
+    span = (" yet" if period == "total" else " " + label.lower()) + (f" for {account}" if account else "")
+    if account:
+        label += f" · {account}"
     messages = "".join(message_html(r) for r in rows) or f"<p class='empty'>No messages{span}</p>"
     trainings = "".join(learned_html(r) for r in learned) or f"<p class='empty'>Nothing learned{span}</p>"
     checked = sum(r["cnt"] for r in stats)
@@ -1729,10 +1756,11 @@ def dashboard(request: Request, period: str = "today"):
     <a href="#admin" role="tab" data-tab="admin">Admin</a>
   </nav>
   <div class="tab" id="tab-overview" role="tabpanel">
-  {periods_html(period)}
+  {periods_html(period, account)}
+  {accounts_nav_html(accounts, account, period)}
   {summary_html(stats, likely_ham, rescued)}
   <div class="top">
-    <section class="card"><h2>Accounts</h2>{accounts_html(stats)}</section>
+    <section class="card"><h2>Accounts</h2>{accounts_html(stats, period, account)}</section>
     <section class="card"><h2>rspamd</h2>{rspamd_body}</section>
   </div>
   <section class="card"><h2>Messages · {e(label)} <span class="count">{shown}</span></h2>

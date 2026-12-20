@@ -394,6 +394,47 @@ def test_dashboard_period_counts_tiles(web, db_path):
     assert "<div class='label'>Spam</div><div class='value'>2</div>" in total
 
 
+def test_dashboard_account_filter(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Seznam mail", account="seznam.cz", decision="SPAM", score=12, moved=1, folder="spam")
+    add_log(db_path, subject="Gmail mail", account="gmail.com")
+    add_log(db_path, subject="Old gmail", account="gmail.com", ts="2020-01-01 10:00:00")
+    with sqlite3.connect(db_path) as c:
+        c.execute("INSERT INTO learned (ts, account, folder, uidvalidity, uid, kind, subject, result) VALUES "
+                  "(strftime('%Y-%m-%d %H:%M:%S', 'now'), 'seznam.cz', 'spam', 1, 1, 'spam', 'Learned seznam', 'learned')")
+
+    page = client.get("/").text                     # all accounts
+    assert "Seznam mail" in page and "Gmail mail" in page and "Learned seznam" in page
+    assert "<a class='fchip on' href='?period=today#overview' aria-current='page'>All accounts</a>" in page
+    assert "href='?period=today&amp;account=gmail.com#overview'>gmail.com</a>" in page
+
+    page = client.get("/?account=gmail.com").text
+    assert "Gmail mail" in page and "Seznam mail" not in page and "Learned seznam" not in page
+    assert "Messages · Today · gmail.com" in page
+    assert "<div class='label'>Checked</div><div class='value'>1</div>" in page
+    assert "<div class='label'>Spam</div><div class='value'>0</div>" in page
+    # The account stays selected when the period changes, and vice versa.
+    assert "href='?period=total&amp;account=gmail.com#overview'>Total</a>" in page
+    assert "aria-current='page'>gmail.com</a>" in page
+    # Its name in the Accounts card goes back to all accounts.
+    assert "href='?period=today#overview'\n            title='Show all accounts'>gmail.com</a>" in page
+
+    page = client.get("/?period=total&account=gmail.com").text
+    assert "Old gmail" in page and "Seznam mail" not in page
+
+    page = client.get("/?account=seznam.cz&period=yesterday").text
+    assert "No messages yesterday for seznam.cz" in page
+
+    page = client.get("/?account=nobody.example").text   # unknown: all accounts
+    assert "Seznam mail" in page and "Gmail mail" in page
+
+
+def test_no_account_chips_with_one_account(web, db_path):
+    _, client = web
+    add_log(db_path, account="only.example")
+    assert "All accounts" not in client.get("/").text
+
+
 def test_dashboard_uses_browser_time_zone(web, db_path):
     _, client = web
     client.cookies.set("tz", PRAGUE)
