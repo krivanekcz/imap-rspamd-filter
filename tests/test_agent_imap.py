@@ -174,11 +174,11 @@ def test_rspamd_down_retries_next_cycle(agent, imap, monkeypatch, scorer):
 
 # ------------------------------------------------------------------ dashboard moves
 
-def request_move(db_path, subject, target, account="test"):
+def request_move(db_path, subject, target, account="test", learn=None):
     with sqlite3.connect(db_path) as c:
         (log_id,) = c.execute("SELECT id FROM logs WHERE subject = ?", (subject,)).fetchone()
-        return c.execute("INSERT INTO move_requests (ts, account, log_id, target) VALUES ('t', ?, ?, ?)",
-                         (account, log_id, target)).lastrowid
+        return c.execute("INSERT INTO move_requests (ts, account, log_id, target, learn) VALUES ('t', ?, ?, ?, ?)",
+                         (account, log_id, target, learn)).lastrowid
 
 
 def move_result(db_path, req_id):
@@ -336,3 +336,78 @@ def test_incremental_learning_from_folders(load_agent, imap, monkeypatch, db_pat
     agent.run_cycle()
     agent.run_cycle()
     assert sorted(learned) == ["ham", "spam"]
+
+
+# ------------------------------------------------------------------ marked as spam / ham in the dashboard
+
+@pytest.fixture
+def marker(monkeypatch):
+    def install(agent, result="learned"):
+        calls = []
+        monkeypatch.setattr(agent, "learn_rspamd",
+                            lambda raw, kind: calls.append((kind, b"Subject:" in raw)) or result)
+        return calls
+    return install
+
+
+def test_mark_spam_learns_and_moves(agent, imap, scorer, marker, db_path):
+    scorer(agent)
+    calls = marker(agent)
+    imap.add("INBOX", make_msg("Promo"))
+    agent.run_cycle()
+    req = request_move(db_path, "Promo", "spam", learn="spam")
+    agent.process_move_requests()
+    assert move_result(db_path, req) == ("done", "learned as spam, moved to spam")
+    assert calls == [("spam", True)]
+    assert imap.subjects("spam") == ["Promo"] and logs(db_path)["Promo"]["folder"] == "spam"
+    (row,) = rows(db_path, "SELECT kind, folder, subject, result FROM learned")
+    assert dict(row) == {"kind": "spam", "folder": "INBOX", "subject": "Promo", "result": "marked: learned"}
+    assert logs(db_path)["Promo"]["marked"] == "spam"
+
+
+def test_mark_ham_already_in_inbox_only_learns(agent, imap, scorer, marker, db_path):
+    scorer(agent)
+    calls = marker(agent, "already learned")
+    imap.add("INBOX", make_msg("Newsletter"))
+    agent.run_cycle()
+    req = request_move(db_path, "Newsletter", "inbox", learn="ham")
+    agent.process_move_requests()
+    assert move_result(db_path, req) == ("done", "already learned as ham, already in INBOX")
+    assert calls == [("ham", True)] and imap.subjects("INBOX") == ["Newsletter"]
+
+
+def test_mark_ham_moved_by_hand_meanwhile(agent, imap, scorer, marker, db_path):
+    scorer(agent)
+    calls = marker(agent)
+    uid = imap.add("INBOX", make_msg("Promo"))
+    agent.run_cycle()
+    req = request_move(db_path, "Promo", "spam", learn="spam")
+    imap.move("INBOX", uid, "spam")
+    agent.process_move_requests()
+    assert move_result(db_path, req) == ("done", "learned as spam, already in spam")
+    assert calls == [("spam", True)] and logs(db_path)["Promo"]["folder"] == "spam"
+
+
+def test_mark_refused_by_rspamd_does_not_move(agent, imap, scorer, marker, db_path):
+    scorer(agent)
+    marker(agent, "skipped (400: message too short)")
+    imap.add("INBOX", make_msg("Promo"))
+    agent.run_cycle()
+    req = request_move(db_path, "Promo", "spam", learn="spam")
+    agent.process_move_requests()
+    status, result = move_result(db_path, req)
+    assert status == "failed" and "message too short" in result
+    assert imap.subjects("spam") == [] and logs(db_path)["Promo"]["folder"] == "inbox"
+    assert logs(db_path)["Promo"]["marked"] is None
+
+
+def test_mark_in_dry_run_learns_without_moving(load_agent, imap, scorer, marker, db_path):
+    agent = load_agent(DRY_RUN="true")
+    scorer(agent)
+    calls = marker(agent)
+    imap.add("INBOX", make_msg("Promo"))
+    agent.run_cycle()
+    req = request_move(db_path, "Promo", "spam", learn="spam")
+    agent.process_move_requests()
+    assert move_result(db_path, req) == ("done", "learned as spam; DRY_RUN is on: not moved")
+    assert calls == [("spam", True)] and imap.subjects("spam") == []

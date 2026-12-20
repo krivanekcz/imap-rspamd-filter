@@ -111,7 +111,8 @@ def test_blacklisting_from_a_message_queues_a_move(web, db_path):
     assert client.post("/api/lists", json=body, headers=DASH).json()["move"]["id"] == move["id"]
 
     status = client.get(f"/api/moves/{move['id']}").json()
-    assert status == {"status": "pending", "result": None, "target": "spam", "log_id": log_id, "folder": "inbox"}
+    assert status == {"status": "pending", "result": None, "target": "spam", "learn": None, "log_id": log_id,
+                      "folder": "inbox"}
     assert client.get("/api/moves/9999").status_code == 404
 
 
@@ -271,6 +272,46 @@ def test_move_without_listing_rejects(web, db_path, body, code):
     assert client.post("/api/moves", json=body, headers=DASH).status_code == code
 
 
+def test_mark_as_spam_learns_and_moves(web, db_path):
+    _, client = web
+    log_id = add_log(db_path, subject="Promo")
+    move = client.post("/api/mark", json={"log_id": log_id, "kind": "spam"}, headers=DASH).json()["move"]
+    assert move["target"] == "spam" and move["learn"] == "spam"
+    assert db_rows(db_path, "SELECT log_id, target, learn, status FROM move_requests") == [
+        (log_id, "spam", "spam", "pending")]
+    # Asking again reuses the pending request.
+    assert client.post("/api/mark", json={"log_id": log_id, "kind": "spam"}, headers=DASH).json()["move"]["id"] == move["id"]
+    # A plain move to the same folder is a separate request (it doesn't learn).
+    plain = client.post("/api/moves", json={"log_id": log_id, "target": "spam"}, headers=DASH).json()["move"]
+    assert plain["id"] != move["id"] and plain["learn"] is None
+    assert client.get(f"/api/moves/{move['id']}").json()["learn"] == "spam"
+    # The sender lists are untouched.
+    assert all(not v for lst in client.get("/api/lists").json().values() for v in lst.values())
+
+
+def test_mark_as_ham_already_in_inbox_still_learns(web, db_path):
+    _, client = web
+    log_id = add_log(db_path, subject="Fine", folder="inbox")
+    move = client.post("/api/mark", json={"log_id": log_id, "kind": "ham"}, headers=DASH).json()["move"]
+    assert move["target"] == "inbox" and move["learn"] == "ham"
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"log_id": 999, "kind": "spam"}, 404),
+    ({"log_id": 1, "kind": "eggs"}, 400),
+])
+def test_mark_rejects(web, db_path, body, code):
+    _, client = web
+    add_log(db_path)
+    assert client.post("/api/mark", json=body, headers=DASH).status_code == code
+
+
+def test_mark_needs_dashboard_header(web, db_path):
+    _, client = web
+    log_id = add_log(db_path)
+    assert client.post("/api/mark", json={"log_id": log_id, "kind": "spam"}).status_code == 403
+
+
 def test_move_without_listing_needs_dashboard_header(web, db_path):
     _, client = web
     log_id = add_log(db_path, folder="spam")
@@ -359,3 +400,24 @@ def test_dashboard_uses_browser_time_zone(web, db_path):
     assert f'data-tz="{PRAGUE}"' in client.get("/").text
     client.cookies.set("tz", "Not/AZone")
     assert 'data-tz="UTC"' in client.get("/").text
+
+
+def test_marked_message_shows_the_users_verdict(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Sneaky", decision="HAM", score=1.0, folder="spam", found_in="spam", marked="spam")
+    add_log(db_path, subject="Unsure", decision="HAM", score=1.0, folder="spam", found_in="spam")
+    page = client.get("/").text
+    card = page[page.index("Sneaky") - 1500:page.index("Sneaky")]
+    card = card[card.rindex("<article"):]
+    assert "pill spam'>SPAM<" in card and "marked spam</span>" in card
+    assert "likely not spam" not in card and "provider spam" not in card
+    # Counted as spam, and no longer as ham in the Spam folder (only the unmarked one is).
+    assert "1 in Spam folder" in page
+
+
+def test_marked_not_spam_counts_as_ham(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Friend", decision="SPAM", score=12, moved=1, folder="inbox", marked="ham")
+    page = client.get("/").text
+    assert "marked not spam</span>" in page and "pill ham'>HAM<" in page
+    assert "not moved</span>" not in page

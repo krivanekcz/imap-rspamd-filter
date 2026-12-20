@@ -234,11 +234,18 @@ class MoveRequest(BaseModel):
     target: str
 
 
-def request_move(log_id: int, target: str) -> dict | None:
+class MarkRequest(BaseModel):
+    log_id: int
+    kind: str   # 'spam' or 'ham'
+
+
+def request_move(log_id: int, target: str, learn: str | None = None) -> dict | None:
     """Queue a move of the message to target ('inbox' or 'spam').
 
-    The account's agent does the move (only it has the mailbox password).
-    Returns the request, or None when the message is already there.
+    With learn ('spam'/'ham') the agent also teaches rspamd Bayes the message
+    as that, even when it is already in the target folder.
+    The account's agent does the work (only it has the mailbox password).
+    Returns the request, or None when there is nothing to do.
     """
     if target not in ("inbox", "spam"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown folder")
@@ -250,21 +257,21 @@ def request_move(log_id: int, target: str) -> dict | None:
         ).fetchone()
         if row is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "No such message")
-        if row["folder"] == target:
+        if row["folder"] == target and not learn:
             return None
         pending = conn.execute(
-            "SELECT id FROM move_requests WHERE log_id = ? AND status = 'pending' AND target = ?",
-            (log_id, target),
+            "SELECT id FROM move_requests WHERE log_id = ? AND status = 'pending' AND target = ? "
+            "AND learn IS ?", (log_id, target, learn),
         ).fetchone()
         if pending:
-            return {"id": pending["id"], "target": target}
+            return {"id": pending["id"], "target": target, "learn": learn}
         with conn:
             cur = conn.execute(
-                "INSERT INTO move_requests (ts, account, log_id, target) "
-                "VALUES (strftime('%Y-%m-%d %H:%M:%S', 'now'), ?, ?, ?)",
-                (row["account"], log_id, target),
+                "INSERT INTO move_requests (ts, account, log_id, target, learn) "
+                "VALUES (strftime('%Y-%m-%d %H:%M:%S', 'now'), ?, ?, ?, ?)",
+                (row["account"], log_id, target, learn),
             )
-        return {"id": cur.lastrowid, "target": target}
+        return {"id": cur.lastrowid, "target": target, "learn": learn}
     except sqlite3.OperationalError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Can't queue the move: {exc}") from exc
     finally:
@@ -327,10 +334,19 @@ def move_message(req: MoveRequest):
     return {"move": request_move(req.log_id, req.target)}
 
 
+@app.post("/api/mark", dependencies=[Depends(require_auth), Depends(require_same_origin)])
+def mark_message(req: MarkRequest):
+    """Mark one message as spam (learn it as spam, move it to Spam) or as ham
+    (learn it as ham, move it back to INBOX). The sender's lists are untouched."""
+    if req.kind not in ("spam", "ham"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Mark as spam or ham")
+    return {"move": request_move(req.log_id, "spam" if req.kind == "spam" else "inbox", learn=req.kind)}
+
+
 @app.get("/api/moves/{move_id}", dependencies=[Depends(require_auth)])
 def move_status(move_id: int):
     rows = query_args(
-        "SELECT m.status, m.result, m.target, m.log_id, "
+        "SELECT m.status, m.result, m.target, m.learn, m.log_id, "
         "COALESCE(l.folder, CASE WHEN l.moved = 1 THEN 'spam' ELSE 'inbox' END) AS folder "
         "FROM move_requests m JOIN logs l ON l.id = m.log_id WHERE m.id = ?", (move_id,))
     if not rows:
@@ -881,24 +897,30 @@ def folder_badge(folder: str, pending: str | None = None) -> str:
 
 
 def message_html(r) -> str:
-    decision = r["decision"]
+    marked = r["marked"] if "marked" in r.keys() else None
+    decision = marked.upper() if marked else r["decision"]
     cls = VERDICT_CLASS.get(decision, "gray")
     tags = [folder_badge(r["folder"], r["pending_move"])]
+    if marked:
+        # The user's verdict replaces rspamd's, and with it the warnings about it.
+        tags.append(f"<span class='tag mark' title='Marked by you; rspamd scored it as {e(r['decision'])}'>"
+                    f"marked {'spam' if marked == 'spam' else 'not spam'}</span>")
+        r = {**dict(r), "found_in": None, "decision": decision}
     if r["dry_run"]:
         tags.append("<span class='tag'>dry run</span>")
     found_in = r["found_in"] if "found_in" in r.keys() else None
     if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"] \
-            and found_in != "spam":
+            and found_in != "spam" and not marked:
         tags.append("<span class='tag warn' title='Scored as spam but still in INBOX'>not moved</span>")
     if found_in == "spam":
         if "rescued" in r.keys() and r["rescued"]:
-            tags.append("<span class='tag ok' title='Whitelisted sender: moved back from Spam "
+            tags.append("<span class='tag ok found' title='Whitelisted sender: moved back from Spam "
                         "automatically'>rescued</span>")
         elif decision == "HAM" and r["folder"] == "spam":
-            tags.append("<span class='tag warn' title='The mail provider put this in Spam, "
+            tags.append("<span class='tag warn found' title='The mail provider put this in Spam, "
                         "but rspamd scores it as ham'>likely not spam</span>")
         else:
-            tags.append("<span class='tag' title='Put in Spam by the mail provider'>provider spam</span>")
+            tags.append("<span class='tag found' title='Put in Spam by the mail provider'>provider spam</span>")
     addr, domain = sender_parts(r["sender"])
     menu = (
         f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
@@ -1077,6 +1099,7 @@ dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
 .sheet .group .label { font-size: 0.75rem; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
 .sheet .group .label b { color: var(--text); font-weight: 600; }
 .sheet .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.sheet .group[data-kind="message"] .btns { margin-bottom: 8px; }
 .sheet button.act { font: inherit; font-size: 0.9rem; font-weight: 600; padding: 12px; border-radius: 14px;
   border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
 .sheet button.act.white { color: var(--ham); } .sheet button.act.black { color: var(--spam); }
@@ -1218,9 +1241,10 @@ function renderSheet() {
   const {addr, domain} = current;
   sheet.querySelector('.who').textContent = addr;
   const f = current.card.dataset.folder;
-  document.getElementById('sheet-hint').textContent = f === 'spam'
+  document.getElementById('sheet-hint').textContent = (f === 'spam'
     ? 'This message is in Spam: whitelisting moves it back to INBOX.'
-    : 'This message is in INBOX: blacklisting moves it to Spam.';
+    : 'This message is in INBOX: blacklisting moves it to Spam.')
+    + ' Spam / Not spam teaches rspamd (Bayes) this message and moves it to Spam / INBOX.';
   const mv = sheet.querySelector('button.move');
   mv.textContent = f === 'spam' ? 'Move to INBOX' : 'Move to Spam';
   mv.dataset.target = f === 'spam' ? 'inbox' : 'spam';
@@ -1249,8 +1273,21 @@ function setFolderBadge(card, folder, moving) {
   if (!moving) card.dataset.folder = folder;
 }
 
+function setMarked(card, kind) {
+  // Show the user's verdict in place of rspamd's, as the page does after a reload.
+  const verdict = kind === 'spam' ? 'spam' : 'ham';
+  const pill = card.querySelector('.pill');
+  pill.className = 'pill ' + verdict; pill.textContent = verdict.toUpperCase();
+  card.classList.remove('spam', 'ham', 'gray'); card.classList.add(verdict);
+  card.querySelectorAll('.tag.found, .tag.warn, .tag.mark').forEach(t => t.remove());
+  const tag = document.createElement('span'); tag.className = 'tag mark';
+  tag.title = 'Marked by you'; tag.textContent = kind === 'spam' ? 'marked spam' : 'marked not spam';
+  card.querySelector('.fold').after(tag);
+}
+
 async function followMove(move, card) {
   const where = move.target === 'spam' ? 'Spam' : 'INBOX';
+  const what = move.learn ? `Marked as ${move.learn === 'spam' ? 'spam' : 'not spam'}` : null;
   const before = card.dataset.folder;
   setFolderBadge(card, move.target, true);
   busy = true;
@@ -1261,12 +1298,14 @@ async function followMove(move, card) {
       try { m = await getJSON(`/api/moves/${move.id}`); } catch (e) { continue; }
       if (m.status === 'pending') continue;
       setFolderBadge(card, m.folder, false);
-      if (m.status === 'done') toast(`Message moved to ${where}`);
+      if (what && m.status === 'done') setMarked(card, move.learn);
+      if (what) toast(m.status === 'done' ? `${what}: ${m.result}` : `Not marked: ${m.result}`, m.status !== 'done');
+      else if (m.status === 'done') toast(`Message moved to ${where}`);
       else toast(`Not moved: ${m.result}`, m.status === 'failed');
       return;
     }
     setFolderBadge(card, before, false);
-    toast('Move still pending; is the agent running?', true);
+    toast((what ? 'Mark' : 'Move') + ' still pending; is the agent running?', true);
   } finally { busy = false; }
 }
 
@@ -1289,6 +1328,14 @@ sheet.addEventListener('click', async ev => {
     mv.disabled = false;
     if (res && res.move) { sheet.close(); followMove(res.move, current.card); }
     else if (res) toast('Already there');
+    return;
+  }
+  const mk = ev.target.closest('button.mark');
+  if (mk) {
+    mk.disabled = true;
+    const res = await api('/api/mark', {log_id: current.logId, kind: mk.dataset.mark});
+    mk.disabled = false;
+    if (res && res.move) { sheet.close(); followMove(res.move, current.card); }
     return;
   }
   const b = ev.target.closest('button.act'); if (!b) return;
@@ -1607,18 +1654,20 @@ def dashboard(request: Request, period: str = "today"):
         period = "today"
     zone = local_zone(request.cookies.get("tz"))
     where, args = period_where(period_bounds(period, datetime.now(zone)))
+    have = {c["name"] for c in query("PRAGMA table_info(logs)")}
+    # The user's mark overrides rspamd's verdict in every count.
+    verdict = "COALESCE(UPPER(marked), decision)" if "marked" in have else "decision"
     stats = query_args(f"""
-        SELECT account, decision, SUM(dry_run = 0) AS live, SUM(dry_run = 1) AS dry,
+        SELECT account, {verdict} AS decision, SUM(dry_run = 0) AS live, SUM(dry_run = 1) AS dry,
                SUM(moved) AS moved, COUNT(*) AS cnt
         FROM logs
         {where}
-        GROUP BY account, decision
-        ORDER BY account, decision
+        GROUP BY account, {verdict}
+        ORDER BY account, {verdict}
     """, args)
-    have = {c["name"] for c in query("PRAGMA table_info(logs)")}
     extra = "".join(
         f", {col}" if col in have else f", NULL AS {col}"
-        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued")
+        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued", "marked")
     )
     folder = "COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END)" if "folder" in have \
         else "CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END"
@@ -1636,7 +1685,7 @@ def dashboard(request: Request, period: str = "today"):
     and_ = f"{where} AND" if where else "WHERE"
     likely_ham = query_args(f"""
         SELECT COUNT(*) AS n FROM logs
-        {and_} found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'
+        {and_} found_in = 'spam' AND decision = 'HAM' AND folder = 'spam'{" AND marked IS NULL" if "marked" in have else ""}
     """, args)[0]["n"] if "found_in" in have else 0
     rescued = query_args(f"SELECT COUNT(*) AS n FROM logs {and_} rescued = 1",
                          args)[0]["n"] if "rescued" in have else 0
@@ -1687,7 +1736,7 @@ def dashboard(request: Request, period: str = "today"):
     <section class="card"><h2>rspamd</h2>{rspamd_body}</section>
   </div>
   <section class="card"><h2>Messages · {e(label)} <span class="count">{shown}</span></h2>
-    <p class="muted small">Tap a message to whitelist or blacklist its sender.</p>
+    <p class="muted small">Tap a message to mark it as spam or not spam, or to whitelist or blacklist its sender.</p>
     <div class="list wide">{messages}</div></section>
   <section class="card"><h2>Sender lists</h2>
     <p class="muted small">Applied by rspamd to new mail within about a minute: blacklist adds +20 (spam),
@@ -1772,6 +1821,10 @@ def dashboard(request: Request, period: str = "today"):
     </div>
     <div class="group" data-kind="message">
       <div class="label">This message only</div>
+      <div class="btns">
+        <button class="act white mark" data-mark="ham">Not spam</button>
+        <button class="act black mark" data-mark="spam">Spam</button>
+      </div>
       <button class="move"></button>
     </div>
     <p class="hint muted small" id="sheet-hint"></p>
