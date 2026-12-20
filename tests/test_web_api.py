@@ -232,8 +232,9 @@ def test_dashboard_messages(web, db_path):
 
     page = client.get("/").text
     assert "<script>alert(1)</script>" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
-    assert "fold spam" in page and "fold inbox" in page and "→ SPAM…" in page
+    assert "fold spam" in page and "fold inbox" in page and "→ Spam…" in page
     assert "185.181.177.65" in page and "DKIM ✓" in page
+    assert "<span class='who'>Evil</span><span class='addr'>x@evil.example</span>" in page
     assert "data-addr='x@evil.example'" in page and "data-domain='evil.example'" in page
 
 
@@ -446,6 +447,14 @@ def test_dashboard_account_filter(web, db_path):
     assert "Seznam mail" in page and "Gmail mail" in page
 
 
+def test_cards_name_the_account_only_when_not_filtered(web, db_path):
+    _, client = web
+    add_log(db_path, account="gmail.com")
+    add_log(db_path, account="seznam.cz")
+    assert "<span class='acct'>gmail.com</span>" in client.get("/").text
+    assert "<span class='acct'>" not in client.get("/?account=gmail.com").text
+
+
 def test_no_account_chips_with_one_account(web, db_path):
     _, client = web
     add_log(db_path, account="only.example")
@@ -465,9 +474,9 @@ def test_marked_message_shows_the_users_verdict(web, db_path):
     add_log(db_path, subject="Sneaky", decision="HAM", score=1.0, folder="spam", found_in="spam", marked="spam")
     add_log(db_path, subject="Unsure", decision="HAM", score=1.0, folder="spam", found_in="spam")
     page = client.get("/").text
-    card = page[page.index("Sneaky") - 1500:page.index("Sneaky")]
-    card = card[card.rindex("<article"):]
-    assert "pill spam'>SPAM<" in card and "marked spam</span>" in card
+    at = page.index("Sneaky")
+    card = page[page.rindex("<article", 0, at):page.index("</article>", at)]
+    assert "class='pill spam'" in card and ">SPAM<span class='score'>1.0<" in card and "marked spam</span>" in card
     assert "likely not spam" not in card and "provider spam" not in card
     # Counted as spam, and no longer as ham in the Spam folder (only the unmarked one is).
     assert "1 in Spam folder" in page
@@ -477,5 +486,5 @@ def test_marked_not_spam_counts_as_ham(web, db_path):
     _, client = web
     add_log(db_path, subject="Friend", decision="SPAM", score=12, moved=1, folder="inbox", marked="ham")
     page = client.get("/").text
-    assert "marked not spam</span>" in page and "pill ham'>HAM<" in page
+    assert "marked not spam</span>" in page and "class='pill ham'" in page and ">HAM<span class='score'>" in page
     assert "not moved</span>" not in page

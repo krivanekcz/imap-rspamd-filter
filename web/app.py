@@ -891,51 +891,57 @@ DKIM_BADGE = {
 }
 
 
-def origin_html(r) -> str:
-    """IP + country flag + ASN + DKIM line; empty for rows logged before this was recorded."""
+def origin_pills(r) -> tuple[list[str], str]:
+    """(pills for the card, detail line for Details) from IP, country, ASN and DKIM.
+
+    Both are empty for rows logged before this was recorded."""
     keys = r.keys()
     ip = r["ip"] if "ip" in keys else None
     dkim = r["dkim"] if "dkim" in keys else None
-    if not ip and not dkim:
-        return ""
-    parts = []
+    pills, detail = [], []
     if ip:
         c = country_of(ip)
-        geo = (f"<span class='flag' title='{e(c[1])}' aria-label='{e(c[1])}'>{flag(c[0])}</span>"
-               f"<span class='cc'>{e(c[0])}</span>") if c else ""
-        asn = f"<span class='muted'>AS{e(r['asn'])}</span>" if r["asn"] else ""
-        parts.append(f"<span class='geo'>{geo}<span class='ip'>{e(ip)}</span>{asn}</span>")
+        asn = f"AS{r['asn']}" if r["asn"] else ""
+        if c:
+            pills.append(f"<span class='tag geo' title='{e(c[1])} · {e(ip)}'>"
+                         f"<span class='flag' aria-hidden='true'>{flag(c[0])}</span>{e(c[0])}</span>")
+        detail.append(f"<span class='ip'>{e(ip)}</span>" + (f" <span class='muted'>{e(asn)}</span>" if asn else ""))
     if dkim in DKIM_BADGE:
         cls, label, title = DKIM_BADGE[dkim]
-        detail = r["dkim_detail"] or ""
-        domains = ", ".join(sorted({d.rsplit(":", 1)[0] for d in detail.split(", ") if ":" in d}))
+        sig = r["dkim_detail"] or ""
+        domains = ", ".join(sorted({d.rsplit(":", 1)[0] for d in sig.split(", ") if ":" in d}))
         if dkim == "valid" and not r["dkim_aligned"]:
             cls, title = "warn", "Valid DKIM signature, but from a different domain than the sender"
-        title += f" ({detail})" if detail else ""
-        dom = f" <span class='dom'>{e(domains)}</span>" if domains else ""
-        parts.append(f"<span class='dkim {cls}' title='{e(title)}'>{label}{dom}</span>")
-    return f"<div class='origin'>{''.join(parts)}</div>"
+        title += f" ({sig})" if sig else ""
+        pills.append(f"<span class='tag dkim {cls}' title='{e(title)}'>{label}</span>")
+        if domains:
+            detail.append(f"<span class='muted'>DKIM</span> {e(domains)}")
+    line = f"<div class='origin'>{' · '.join(detail)}</div>" if detail else ""
+    return pills, line
 
 
 def folder_badge(folder: str, pending: str | None = None) -> str:
+    """Where the message is now: a neutral pill, so it doesn't read as a verdict."""
     if pending:
-        return f"<span class='fold moving'>→ {'SPAM' if pending == 'spam' else 'INBOX'}…</span>"
+        return f"<span class='tag fold moving'>→ {'Spam' if pending == 'spam' else 'Inbox'}…</span>"
     cls = "spam" if folder == "spam" else "inbox"
-    return f"<span class='fold {cls}' title='Current folder'>{'SPAM' if cls == 'spam' else 'INBOX'}</span>"
+    return (f"<span class='tag fold {cls}' title='Current folder'>"
+            f"{'Spam' if cls == 'spam' else 'Inbox'}</span>")
 
 
-def message_html(r) -> str:
+def message_html(r, show_account: bool = True) -> str:
     marked = r["marked"] if "marked" in r.keys() else None
     decision = marked.upper() if marked else r["decision"]
     cls = VERDICT_CLASS.get(decision, "gray")
+    dry = " (dry run: never moved)" if r["dry_run"] else ""
+    verdict = (f"<span class='pill {cls}' title='rspamd score {r['score']:.2f}{dry}'>{e(decision)}"
+               f"<span class='score'>{r['score']:.1f}</span></span>")
     tags = [folder_badge(r["folder"], r["pending_move"])]
     if marked:
         # The user's verdict replaces rspamd's, and with it the warnings about it.
         tags.append(f"<span class='tag mark' title='Marked by you; rspamd scored it as {e(r['decision'])}'>"
                     f"marked {'spam' if marked == 'spam' else 'not spam'}</span>")
         r = {**dict(r), "found_in": None, "decision": decision}
-    if r["dry_run"]:
-        tags.append("<span class='tag'>dry run</span>")
     found_in = r["found_in"] if "found_in" in r.keys() else None
     if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"] \
             and found_in != "spam" and not marked:
@@ -949,28 +955,27 @@ def message_html(r) -> str:
                         "but rspamd scores it as ham'>likely not spam</span>")
         else:
             tags.append("<span class='tag found' title='Put in Spam by the mail provider'>provider spam</span>")
+    pills, origin = origin_pills(r)
     addr, domain = sender_parts(r["sender"])
+    name = parseaddr(r["sender"] or "")[0].strip()
+    who = e(name or addr or r["sender"] or "")
     menu = (
         f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
         f" tabindex='0' role='button'"
         f" aria-haspopup='dialog' aria-label='Sender actions for {e(addr)}'"
         if addr else ""
     )
-    more = "<span class='more' aria-hidden='true'>⋯</span>" if addr else ""
     return f"""
     <article class='msg {cls}{" menu" if addr else ""}'{menu}>
-      <div class='row'>
-        <span class='pill {cls}'>{e(decision)}</span>
-        <span class='score'>{r['score']:.2f}</span>
-        {''.join(tags)}
-        <span class='grow'></span>
-        <span class='muted small'>{when(r['ts'])}</span>
-        {more}
+      <div class='mhead'>
+        <div class='subject'>{e(r['subject']) or "<span class='muted'>(no subject)</span>"}</div>
+        <span class='when'>{when(r['ts'])}</span>
       </div>
-      <div class='subject'>{e(r['subject']) or "<span class='muted'>(no subject)</span>"}</div>
-      <div class='muted small ellipsis'>{e(r['sender'])} → {e(r['account'])}</div>
-      {origin_html(r)}
-      <details><summary>Symbols</summary><div class='chips'>{symbol_chips(r['symbols'])}</div></details>
+      <div class='from' title='{e(r['sender'])}'><span class='who'>{who}</span>{
+        f"<span class='addr'>{e(addr)}</span>" if name and addr else ""}{
+        f"<span class='acct'>{e(r['account'])}</span>" if show_account else ""}</div>
+      <div class='tags'>{verdict}{''.join(tags)}{''.join(pills)}</div>
+      <details><summary>Details</summary>{origin}<div class='chips'>{symbol_chips(r['symbols'])}</div></details>
     </article>"""
 
 
@@ -1024,7 +1029,8 @@ main { max-width: 1200px; margin: 0 auto; display: grid; gap: 14px; }
 header { display: flex; align-items: center; gap: 10px; padding: 4px 2px 6px; }
 header h1 { font-size: 1.3rem; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 header .grow { flex: 1; }
-header .ver { font-size: 0.75rem; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+header .title { display: flex; flex-direction: column; min-width: 0; }
+header .ver { font-size: 0.72rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
      margin: 0 0 10px; font-weight: 600; }
 h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
@@ -1037,7 +1043,7 @@ h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.status { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted);
+.status { flex: none; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted);
           background: var(--card); border: 1px solid var(--line); padding: 5px 10px; border-radius: 999px; }
 .status i { width: 8px; height: 8px; border-radius: 50%; background: var(--ham); box-shadow: 0 0 8px var(--ham); }
 .status.down i { background: var(--spam); box-shadow: 0 0 8px var(--spam); }
@@ -1070,45 +1076,51 @@ h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
 .chip.pos b { color: var(--spam); } .chip.neg b { color: var(--ham); }
 
 .list { display: grid; gap: 10px; }
-.msg { background: var(--card2); border-radius: 14px; padding: 12px 14px; border-left: 3px solid var(--line); min-width: 0; }
+.msg { background: var(--card2); border-radius: 14px; padding: 11px 14px 10px; border-left: 3px solid var(--line);
+       min-width: 0; display: grid; gap: 3px; }
 .msg.spam { border-left-color: var(--spam); } .msg.ham { border-left-color: var(--ham); } .msg.gray { border-left-color: var(--gray); }
-.msg .subject { font-weight: 600; margin: 6px 0 2px; overflow-wrap: anywhere; }
-.pill { font-size: 0.7rem; font-weight: 700; letter-spacing: 0.05em; padding: 2px 9px; border-radius: 999px; text-transform: uppercase; }
+.mhead { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.msg .subject { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere;
+                display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.mhead .when { flex: none; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.from { display: flex; gap: 6px; font-size: 0.8rem; color: var(--muted); min-width: 0; white-space: nowrap; }
+.from .who { color: #c4c4cc; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
+.from .addr { overflow: hidden; text-overflow: ellipsis; flex: 0 100 auto; min-width: 0; }
+.from .acct { margin-left: auto; flex: none; padding-left: 8px; }
+.tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; align-items: center; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 0.68rem; font-weight: 700;
+        letter-spacing: 0.05em; padding: 2px 9px; border-radius: 999px; text-transform: uppercase; line-height: 1.5; }
+.pill .score { font-weight: 600; letter-spacing: 0; opacity: .8; font-variant-numeric: tabular-nums; }
 .pill.spam { background: rgba(255,90,95,.14); color: var(--spam); }
 .pill.ham { background: rgba(52,211,153,.14); color: var(--ham); }
 .pill.gray { background: rgba(251,191,36,.14); color: var(--gray); }
-.score { font-weight: 700; font-variant-numeric: tabular-nums; }
-.tag { font-size: 0.7rem; color: var(--muted); border: 1px solid var(--line); padding: 1px 7px; border-radius: 999px; }
+.tag { display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; color: var(--muted); line-height: 1.5;
+       border: 1px solid var(--line); padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
 .tag.warn { color: var(--gray); border-color: rgba(251,191,36,.4); }
 .tag.ok { color: var(--ham); border-color: rgba(52,211,153,.4); }
-details { margin-top: 6px; }
-summary { cursor: pointer; font-size: 0.78rem; color: var(--accent); list-style: none; padding: 2px 0; }
+.tag.mark { color: var(--accent); border-color: rgba(124,156,255,.4); }
+.tag.fold { color: #c4c4cc; }
+.tag.fold::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.tag.fold.inbox::before { background: var(--ham); } .tag.fold.spam::before { background: var(--spam); }
+.tag.fold.moving { color: var(--gray); border-style: dashed; animation: pulse 1.2s ease-in-out infinite; }
+.tag.fold.moving::before { background: var(--gray); }
+.tag.geo .flag { font-size: 0.85rem; line-height: 1; }
+.tag.dkim.ok { color: var(--ham); } .tag.dkim.bad { color: var(--spam); border-color: rgba(255,90,95,.4); }
+.tag.dkim.warn { color: var(--gray); }
+details { margin-top: 2px; }
+summary { cursor: pointer; font-size: 0.72rem; color: var(--muted); list-style: none; padding: 2px 0; width: max-content; }
 summary::-webkit-details-marker { display: none; }
 summary::before { content: "▸ "; } details[open] summary::before { content: "▾ "; }
 details .chips { margin-top: 6px; }
 
-.fold { font-size: 0.68rem; font-weight: 700; letter-spacing: 0.05em; padding: 1px 8px; border-radius: 6px; }
-.fold.inbox { color: var(--ham); background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.35); }
-.fold.spam { color: var(--spam); background: rgba(255,90,95,.12); border: 1px solid rgba(255,90,95,.4); }
-.fold.moving { color: var(--gray); border: 1px dashed rgba(251,191,36,.5); animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .45; } }
 .sheet .hint { margin: 14px 0 0; }
-.origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; font-size: 0.78rem; }
-.geo { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.geo .flag { font-size: 1.05rem; line-height: 1; }
-.geo .cc { font-weight: 600; }
-.geo .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; color: var(--text); overflow-wrap: anywhere; }
-.dkim { font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
-.dkim .dom { font-weight: 400; opacity: .85; }
-.dkim.ok { color: var(--ham); border-color: rgba(52,211,153,.35); }
-.dkim.bad { color: var(--spam); border-color: rgba(255,90,95,.4); }
-.dkim.warn { color: var(--gray); border-color: rgba(251,191,36,.4); }
-.dkim.off { color: var(--muted); }
+.origin { margin-top: 6px; font-size: 0.75rem; color: #c4c4cc; overflow-wrap: anywhere; }
+.origin .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; }
 .attrib { text-align: center; font-size: 0.72rem; color: #55555f; margin: 4px 0 0; }
 .attrib a { color: inherit; }
 .msg.menu { cursor: pointer; transition: background .15s; -webkit-tap-highlight-color: transparent; }
 .msg.menu:hover, .msg.menu:focus-visible { background: #1c1c22; outline: none; }
-.more { color: var(--muted); font-size: 1.1rem; line-height: 1; padding: 0 2px 0 4px; }
 .chip.entry { padding-right: 4px; }
 .x { background: none; border: 0; color: var(--muted); font-size: 1rem; line-height: 1; padding: 2px 6px;
      cursor: pointer; border-radius: 999px; }
@@ -1231,8 +1243,8 @@ document.querySelectorAll('time[datetime]').forEach(t => {
   const d = new Date(t.getAttribute('datetime').replace(' ', 'T'));
   if (isNaN(d)) return;
   const diff = (today - startOfDay(d)) / 86400000;
-  const label = diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : day.format(d);
-  t.textContent = label + ' ' + fmt.format(d);
+  // Today: just the time; otherwise the day too.
+  t.textContent = diff === 0 ? fmt.format(d) : (diff === 1 ? 'Yesterday' : day.format(d)) + ' ' + fmt.format(d);
   t.title = d.toLocaleString();
 });
 document.getElementById('updated').textContent = fmt.format(new Date());
@@ -1297,8 +1309,8 @@ function openSheet(card) {
 
 function setFolderBadge(card, folder, moving) {
   const b = card.querySelector('.fold'); if (!b) return;
-  const label = folder === 'spam' ? 'SPAM' : 'INBOX';
-  b.className = 'fold ' + (moving ? 'moving' : folder);
+  const label = folder === 'spam' ? 'Spam' : 'Inbox';
+  b.className = 'tag fold ' + (moving ? 'moving' : folder);
   b.textContent = moving ? `→ ${label}…` : label;
   if (!moving) card.dataset.folder = folder;
 }
@@ -1307,7 +1319,7 @@ function setMarked(card, kind) {
   // Show the user's verdict in place of rspamd's, as the page does after a reload.
   const verdict = kind === 'spam' ? 'spam' : 'ham';
   const pill = card.querySelector('.pill');
-  pill.className = 'pill ' + verdict; pill.textContent = verdict.toUpperCase();
+  pill.className = 'pill ' + verdict; pill.firstChild.textContent = verdict.toUpperCase();
   card.classList.remove('spam', 'ham', 'gray'); card.classList.add(verdict);
   card.querySelectorAll('.tag.found, .tag.warn, .tag.mark').forEach(t => t.remove());
   const tag = document.createElement('span'); tag.className = 'tag mark';
@@ -1743,7 +1755,7 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
     span = (" yet" if period == "total" else " " + label.lower()) + (f" for {account}" if account else "")
     if account:
         label += f" · {account}"
-    messages = "".join(message_html(r) for r in rows) or f"<p class='empty'>No messages{span}</p>"
+    messages = "".join(message_html(r, show_account=not account) for r in rows) or f"<p class='empty'>No messages{span}</p>"
     trainings = "".join(learned_html(r) for r in learned) or f"<p class='empty'>Nothing learned{span}</p>"
     checked = sum(r["cnt"] for r in stats)
     shown = f"Latest {len(rows)} of {checked}" if checked > len(rows) else f"{checked}"
@@ -1762,7 +1774,7 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
 <body data-tz="{e(tz_name)}">
 <main>
   <header>
-    <h1>Mail Filter <span class="ver">v{__version__}</span></h1>
+    <div class="title"><h1>Mail Filter</h1><span class="ver">v{__version__}</span></div>
     <span class="grow"></span>
     <span class="status {status_cls}"><i></i>rspamd · <span id="updated">now</span></span>
   </header>
