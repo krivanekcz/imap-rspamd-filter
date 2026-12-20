@@ -883,6 +883,21 @@ def rspamd_html(rspamd: dict) -> tuple[str, str]:
     return "up", body
 
 
+SPF_BADGE = {
+    "pass": ("ok", "SPF ✓", "The sending server is allowed to send for this domain"),
+    "fail": ("bad", "SPF ✗", "The sending server is NOT allowed to send for this domain"),
+    "softfail": ("warn", "SPF ~", "The domain says this server probably shouldn't send its mail (softfail)"),
+    "neutral": ("off", "SPF ?", "The domain makes no statement about this server (neutral)"),
+    "error": ("warn", "SPF ?", "SPF could not be checked (DNS or record error)"),
+    "none": ("off", "No SPF", "The domain publishes no SPF record"),
+    "unchecked": ("off", "SPF n/a", "Not checked: the sender's IP isn't passed to rspamd (RSPAMD_PASS_IP)"),
+}
+DMARC_BADGE = {
+    "pass": ("ok", "DMARC ✓", "The From domain is genuine (SPF or DKIM aligned with it)"),
+    "fail": ("bad", "DMARC ✗", "The From domain is not proven: possibly spoofed"),
+    "error": ("warn", "DMARC ?", "DMARC could not be checked"),
+    "none": ("off", "No DMARC", "The From domain publishes no DMARC policy"),
+}
 DKIM_BADGE = {
     "valid": ("ok", "DKIM ✓", "Valid DKIM signature"),
     "invalid": ("bad", "DKIM ✗", "DKIM signature present but invalid"),
@@ -891,33 +906,53 @@ DKIM_BADGE = {
 }
 
 
-def origin_pills(r) -> tuple[list[str], str]:
-    """(pills for the card, detail line for Details) from IP, country, ASN and DKIM.
-
-    Both are empty for rows logged before this was recorded."""
+def origin_html(r) -> tuple[str, str]:
+    """(origin line, pills) for a card. The line: the sending server's flag,
+    country, IP, hostname and ASN, and the mail client. The pills: newsletter,
+    SPF, DKIM, DMARC. Parts are left out for rows logged before they were
+    recorded."""
     keys = r.keys()
-    ip = r["ip"] if "ip" in keys else None
-    dkim = r["dkim"] if "dkim" in keys else None
-    pills, detail = [], []
+    col = lambda k: r[k] if k in keys else None  # noqa: E731 - older rows lack newer columns
+    ip, dkim = col("ip"), col("dkim")
+    line, parts = "", []
     if ip:
         c = country_of(ip)
-        asn = f"AS{r['asn']}" if r["asn"] else ""
+        rdns, helo = col("rdns"), col("helo")
         if c:
-            pills.append(f"<span class='tag geo' title='{e(c[1])} · {e(ip)}'>"
-                         f"<span class='flag' aria-hidden='true'>{flag(c[0])}</span>{e(c[0])}</span>")
-        detail.append(f"<span class='ip'>{e(ip)}</span>" + (f" <span class='muted'>{e(asn)}</span>" if asn else ""))
+            parts.append(f"<span class='geo' title='{e(c[1])}'><span class='flag' aria-hidden='true'>"
+                         f"{flag(c[0])}</span>{e(c[0])}</span>")
+        parts.append(f"<span class='ip'>{e(ip)}</span>")
+        if rdns or helo:
+            title = " · ".join(x for x in (f"reverse DNS: {rdns}" if rdns else "reverse DNS: none",
+                                           f"HELO: {helo}" if helo else "") if x)
+            label = e(rdns) if rdns else f"<span class='muted'>HELO</span> {e(helo)}"
+            parts.append(f"<span class='host' title='{e(title)}'>{label}</span>")
+        if col("asn"):
+            parts.append(f"<span class='asn'>AS{e(col('asn'))}</span>")
+    if col("mailer"):
+        parts.append(f"<span class='mailer' title='Sent with: {e(col('mailer'))}'>via {e(col('mailer'))}</span>")
+    if parts:
+        line = f"<div class='origin'>{''.join(parts)}</div>"
+    pills = []
+    for value, badges in ((col("spf"), SPF_BADGE), (col("dmarc"), DMARC_BADGE)):
+        if value in badges:
+            cls, label, title = badges[value]
+            pills.append(f"<span class='tag auth {cls}' title='{e(title)}'>{label}</span>")
     if dkim in DKIM_BADGE:
         cls, label, title = DKIM_BADGE[dkim]
-        sig = r["dkim_detail"] or ""
+        sig = col("dkim_detail") or ""
         domains = ", ".join(sorted({d.rsplit(":", 1)[0] for d in sig.split(", ") if ":" in d}))
-        if dkim == "valid" and not r["dkim_aligned"]:
+        if dkim == "valid" and not col("dkim_aligned"):
             cls, title = "warn", "Valid DKIM signature, but from a different domain than the sender"
-        title += f" ({sig})" if sig else ""
-        pills.append(f"<span class='tag dkim {cls}' title='{e(title)}'>{label}</span>")
-        if domains:
-            detail.append(f"<span class='muted'>DKIM</span> {e(domains)}")
-    line = f"<div class='origin'>{' · '.join(detail)}</div>" if detail else ""
-    return pills, line
+        title += f": {domains}" if domains else ""
+        pills.insert(1 if pills and col("spf") in SPF_BADGE else 0,
+                     f"<span class='tag auth {cls}' title='{e(title)}'>{label}</span>")
+    # SPF/DKIM/DMARC as one segmented pill, so the row stays short.
+    out = f"<span class='authset'>{''.join(pills)}</span>" if pills else ""
+    if col("newsletter"):
+        out = ("<span class='tag news' title='Mailing list or newsletter "
+               "(has an unsubscribe header)'>newsletter</span>") + out
+    return line, out
 
 
 def folder_badge(folder: str, pending: str | None = None) -> str:
@@ -955,12 +990,16 @@ def message_html(r, show_account: bool = True) -> str:
                         "but rspamd scores it as ham'>likely not spam</span>")
         else:
             tags.append("<span class='tag found' title='Put in Spam by the mail provider'>provider spam</span>")
-    pills, origin = origin_pills(r)
+    origin, auth_pills = origin_html(r)
+    reply_to = r["reply_to"] if "reply_to" in r.keys() else None
+    dmarc_failed = ("dmarc" in r.keys()) and r["dmarc"] == "fail"
     addr, domain = sender_parts(r["sender"])
     name = parseaddr(r["sender"] or "")[0].strip()
     who = e(name or addr or r["sender"] or "")
     menu = (
         f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
+        + (f" data-reply-to='{e(reply_to)}'" if reply_to and reply_to != addr else "")
+        + (" data-dmarc-fail='1'" if dmarc_failed else "") +
         f" tabindex='0' role='button'"
         f" aria-haspopup='dialog' aria-label='Sender actions for {e(addr)}'"
         if addr else ""
@@ -974,8 +1013,9 @@ def message_html(r, show_account: bool = True) -> str:
       <div class='from' title='{e(r['sender'])}'><span class='who'>{who}</span>{
         f"<span class='addr'>{e(addr)}</span>" if name and addr else ""}{
         f"<span class='acct'>{e(r['account'])}</span>" if show_account else ""}</div>
-      <div class='tags'>{verdict}{''.join(tags)}{''.join(pills)}</div>
-      <details><summary>Details</summary>{origin}<div class='chips'>{symbol_chips(r['symbols'])}</div></details>
+      {origin}
+      <div class='tags'>{verdict}{''.join(tags)}{auth_pills}</div>
+      <details><summary>Symbols</summary><div class='chips'>{symbol_chips(r['symbols'])}</div></details>
     </article>"""
 
 
@@ -1104,9 +1144,13 @@ h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
 .tag.fold.inbox::before { background: var(--ham); } .tag.fold.spam::before { background: var(--spam); }
 .tag.fold.moving { color: var(--gray); border-style: dashed; animation: pulse 1.2s ease-in-out infinite; }
 .tag.fold.moving::before { background: var(--gray); }
-.tag.geo .flag { font-size: 0.85rem; line-height: 1; }
-.tag.dkim.ok { color: var(--ham); } .tag.dkim.bad { color: var(--spam); border-color: rgba(255,90,95,.4); }
-.tag.dkim.warn { color: var(--gray); }
+.tag.auth.ok { color: var(--ham); } .tag.auth.bad { color: var(--spam); border-color: rgba(255,90,95,.4); }
+.tag.auth.warn { color: var(--gray); }
+.tag.news { color: #b9a7ff; border-color: rgba(185,167,255,.35); }
+.authset { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.authset .tag { border: 0; border-radius: 0; padding: 1px 7px; }
+.authset .tag + .tag { border-left: 1px solid var(--line); }
+.authset .tag.bad { background: rgba(255,90,95,.12); }
 details { margin-top: 2px; }
 summary { cursor: pointer; font-size: 0.72rem; color: var(--muted); list-style: none; padding: 2px 0; width: max-content; }
 summary::-webkit-details-marker { display: none; }
@@ -1115,8 +1159,14 @@ details .chips { margin-top: 6px; }
 
 @keyframes pulse { 50% { opacity: .45; } }
 .sheet .hint { margin: 14px 0 0; }
-.origin { margin-top: 6px; font-size: 0.75rem; color: #c4c4cc; overflow-wrap: anywhere; }
-.origin .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; }
+.origin { display: flex; align-items: baseline; gap: 8px; font-size: 0.75rem; color: var(--muted);
+          min-width: 0; white-space: nowrap; }
+.origin .geo { display: inline-flex; align-items: baseline; gap: 4px; color: #c4c4cc; font-weight: 600; flex: none; }
+.origin .flag { font-size: 0.9rem; line-height: 1; }
+.origin .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; color: #c4c4cc; flex: none; }
+.origin .host { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+.origin .asn { flex: none; }
+.origin .mailer { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 2 auto; font-style: italic; }
 .attrib { text-align: center; font-size: 0.72rem; color: #55555f; margin: 4px 0 0; }
 .attrib a { color: inherit; }
 .msg.menu { cursor: pointer; transition: background .15s; -webkit-tap-highlight-color: transparent; }
@@ -1135,6 +1185,9 @@ dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
 .sheet .grab { width: 40px; height: 4px; border-radius: 4px; background: var(--line); margin: 10px auto 4px; }
 .sheet .body { padding: 8px 18px 18px; }
 .sheet .who { font-weight: 600; overflow-wrap: anywhere; margin: 4px 0 2px; }
+.sheet .reply { font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
+.sheet .reply b { color: var(--text); font-weight: 600; }
+.sheet .reply.warn, .sheet .reply.warn b { color: var(--gray); }
 .sheet .group { margin-top: 14px; }
 .sheet .group .label { font-size: 0.75rem; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
 .sheet .group .label b { color: var(--text); font-weight: 600; }
@@ -1282,6 +1335,20 @@ async function api(path, body) {
 function renderSheet() {
   const {addr, domain} = current;
   sheet.querySelector('.who').textContent = addr;
+  // Replies going elsewhere is normal for newsletters, a phishing sign when DMARC fails too.
+  const rt = current.card.dataset.replyTo || '', rdom = rt.split('@')[1] || '';
+  const reply = sheet.querySelector('.reply');
+  reply.hidden = !rt;
+  if (rt) {
+    const other = rdom !== domain && !rdom.endsWith('.' + domain) && !domain.endsWith('.' + rdom);
+    const warn = other && current.card.dataset.dmarcFail === '1';
+    reply.className = 'reply' + (warn ? ' warn' : '');
+    reply.textContent = '';
+    reply.append(warn ? '⚠ Replies go to ' : 'Replies go to ');
+    const b = document.createElement('b'); b.textContent = rt; reply.append(b);
+    if (warn) reply.append(': a different domain, and DMARC failed');
+    else if (other) reply.append(' (a different domain)');
+  }
   const f = current.card.dataset.folder;
   document.getElementById('sheet-hint').textContent = (f === 'spam'
     ? 'This message is in Spam: whitelisting moves it back to INBOX.'
@@ -1321,7 +1388,7 @@ function setMarked(card, kind) {
   const pill = card.querySelector('.pill');
   pill.className = 'pill ' + verdict; pill.firstChild.textContent = verdict.toUpperCase();
   card.classList.remove('spam', 'ham', 'gray'); card.classList.add(verdict);
-  card.querySelectorAll('.tag.found, .tag.warn, .tag.mark').forEach(t => t.remove());
+  card.querySelectorAll('.tag.found, .tag.warn:not(.auth), .tag.mark').forEach(t => t.remove());
   const tag = document.createElement('span'); tag.className = 'tag mark';
   tag.title = 'Marked by you'; tag.textContent = kind === 'spam' ? 'marked spam' : 'marked not spam';
   card.querySelector('.fold').after(tag);
@@ -1720,7 +1787,8 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
     """, args)
     extra = "".join(
         f", {col}" if col in have else f", NULL AS {col}"
-        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued", "marked")
+        for col in ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "found_in", "rescued", "marked", "helo", "rdns",
+                    "spf", "dmarc", "mailer", "newsletter", "reply_to")
     )
     folder = "COALESCE(folder, CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END)" if "folder" in have \
         else "CASE WHEN moved = 1 THEN 'spam' ELSE 'inbox' END"
@@ -1866,6 +1934,7 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
   <div class="body">
     <div class="muted small">Sender</div>
     <div class="who"></div>
+    <div class="reply" hidden></div>
     <div class="group" data-kind="address">
       <div class="label">This address · <b></b></div>
       <div class="btns">

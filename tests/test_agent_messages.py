@@ -1,6 +1,8 @@
 """Header decoding, sender IP / HELO detection, origin summary, rspamd headers."""
 from email import message_from_bytes
 
+import pytest
+
 from fake_imap import make_msg
 
 SEZNAM = "from mx1.seznam.cz (mx1.seznam.cz [10.0.0.5]) by imap.seznam.cz with LMTP; Fri, 18 Dec 2026 10:00:00 +0100"
@@ -48,13 +50,51 @@ def test_external_hop_skips_trusted_relays(load_agent):
     assert agent.external_hop(msg(received=[SENDER, relay])) == ("77.75.78.1", "relay.seznam.cz")
 
 
+@pytest.mark.parametrize("received,expected", [
+    # Postfix: from HELO (RDNS [IP])
+    ("from bulk.example (mta7.esp.example [185.181.177.65]) by mx", ("bulk.example", "mta7.esp.example")),
+    # Gmail writes the looked-up name with a trailing dot
+    ("from mail.shop.example (mail-sor-f41.google.com. [209.85.220.41]) by mx.google.com",
+     ("mail.shop.example", "mail-sor-f41.google.com")),
+    # no reverse DNS
+    ("from Laptop.local (unknown [185.181.177.65]) by mx", ("laptop.local", None)),
+    # Exim: from RDNS ([IP] helo=HELO)
+    ("from mta.esp.example ([185.181.177.65] helo=bulk.example) by mx", ("bulk.example", "mta.esp.example")),
+    # bare IP, no names at all
+    ("from [185.181.177.65] by mx", (None, None)),
+])
+def test_sending_server_names(agent, received, expected):
+    hop = agent.sending_server(msg(received=[SEZNAM, received]))
+    assert (hop["helo"], hop["rdns"]) == expected
+
+
 def test_message_origin(agent):
     options = {"DKIM_TRACE": ["shop.example:+", "esp.example:-"],
                "ASN": ["asn:15169", "ipnet:185.181.176.0/22", "country:US"],
                "R_DKIM_ALIGNED": []}
     o = agent.message_origin(msg(received=[SENDER]), options)
-    assert o == {"ip": "185.181.177.65", "asn": "15169", "dkim": "valid",
-                 "dkim_detail": "shop.example:+, esp.example:-", "dkim_aligned": 1}
+    assert o == {"ip": "185.181.177.65", "helo": "mail.shop.example", "rdns": "mail.shop.example",
+                 "asn": "15169", "dkim": "valid", "dkim_detail": "shop.example:+, esp.example:-",
+                 "dkim_aligned": 1, "spf": "unchecked", "dmarc": None, "mailer": None, "newsletter": 0,
+                 "list_unsub": None, "reply_to": None}
+
+
+def test_message_traits(load_agent):
+    agent = load_agent(RSPAMD_PASS_IP="true")
+    m = msg(headers={"X-Mailer": "PHPMailer 5.1 (phpmailer.sourceforge.net)",
+                     "List-Unsubscribe": "<https://esp.example/u/1>,\r\n <mailto:u@esp.example>",
+                     "Reply-To": "Support <Help@Other.Example>"})
+    t = agent.message_traits(m, {"R_SPF_SOFTFAIL": [], "DMARC_POLICY_REJECT": [], "DMARC_NA": []})
+    assert t == {"spf": "softfail", "dmarc": "fail", "mailer": "PHPMailer 5.1 (phpmailer.sourceforge.net)",
+                 "newsletter": 1, "list_unsub": "<https://esp.example/u/1>, <mailto:u@esp.example>",
+                 "reply_to": "help@other.example"}
+
+
+def test_message_traits_user_agent_list_id_and_unchecked_spf(agent):
+    t = agent.message_traits(msg(headers={"User-Agent": "Thunderbird 128", "List-Id": "<club.lists.example>"}),
+                             {"R_SPF_NA": [], "DMARC_POLICY_ALLOW": []})
+    assert (t["spf"], t["dmarc"], t["mailer"], t["newsletter"]) == ("unchecked", "pass", "Thunderbird 128", 1)
+    assert agent.message_traits(msg(), {})["newsletter"] == 0
 
 
 def test_message_origin_dkim_states(agent):

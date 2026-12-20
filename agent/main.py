@@ -175,7 +175,9 @@ def init_db() -> None:
         if "moved" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN moved INTEGER NOT NULL DEFAULT 0")
         # Message origin and authentication, shown in the dashboard.
-        for col in ("ip TEXT", "asn TEXT", "dkim TEXT", "dkim_detail TEXT", "dkim_aligned INTEGER"):
+        for col in ("ip TEXT", "asn TEXT", "dkim TEXT", "dkim_detail TEXT", "dkim_aligned INTEGER",
+                    "helo TEXT", "rdns TEXT", "spf TEXT", "dmarc TEXT", "mailer TEXT",
+                    "newsletter INTEGER", "list_unsub TEXT", "reply_to TEXT"):
             if col.split()[0] not in cols:
                 conn.execute(f"ALTER TABLE logs ADD COLUMN {col}")
         # Where the message is now ('inbox' / 'spam') and its Message-ID, to find it again.
@@ -403,13 +405,15 @@ def log_to_db(
             """INSERT INTO logs (ts, account, uid, sender, subject, score, decision, symbols,
                                  dry_run, uidvalidity, msg_hash, moved,
                                  ip, asn, dkim, dkim_detail, dkim_aligned, folder, message_id, found_in,
-                                 rescued)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 rescued, helo, rdns, spf, dmarc, mailer, newsletter, list_unsub, reply_to)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (_now(), ACCOUNT_NAME, str(uid), _decode_hdr(msg.get("From")), _decode_hdr(msg.get("Subject")),
              score, decision, sym_str, int(DRY_RUN), uidvalidity, msg_hash, int(moved),
              origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"],
              "inbox" if rescued else "spam" if moved or found_in == "spam" else "inbox",
-             (msg.get("Message-ID") or "").strip() or None, found_in, int(rescued)),
+             (msg.get("Message-ID") or "").strip() or None, found_in, int(rescued),
+             origin.get("helo"), origin.get("rdns"), origin.get("spf"), origin.get("dmarc"),
+             origin.get("mailer"), origin.get("newsletter"), origin.get("list_unsub"), origin.get("reply_to")),
         )
 
 
@@ -452,6 +456,25 @@ def _is_trusted(ip: ipaddress._BaseAddress) -> bool:
 
 def external_hop(msg: Message) -> tuple[str, str | None] | None:
     """(IP, HELO) of the first untrusted hop, reading Received headers top-down."""
+    hop = sending_server(msg)
+    return (hop["ip"], hop["helo"] or hop["rdns"]) if hop else None
+
+
+def _host(name: str | None) -> str | None:
+    name = (name or "").strip().rstrip(".").lower()
+    return name if name and name != "unknown" and not name.startswith("[") else None
+
+
+def sending_server(msg: Message) -> dict | None:
+    """IP, HELO and reverse-DNS name of the server that handed the message to
+    the provider: the first untrusted hop, reading Received headers top-down.
+
+    Handles both common layouts of the "from" part:
+      Postfix, Gmail: from HELO (RDNS [IP])
+      Exim:           from RDNS ([IP] helo=HELO)
+    rdns is the receiving server's lookup ('unknown' when there was none),
+    helo is what the sender called itself.
+    """
     for hdr in msg.get_all("Received", []):
         hdr = " ".join(str(hdr).split())
         from_part = re.split(r"\s+by\s+", hdr, maxsplit=1, flags=re.I)[0]
@@ -466,9 +489,52 @@ def external_hop(msg: Message) -> tuple[str, str | None] | None:
                 continue
         if ip is None or _is_trusted(ip):
             continue
-        helo = _HELO_RE.search(from_part) or _FROM_RE.search(from_part)
-        return str(ip), (helo.group(1) if helo else None)
+        first = _FROM_RE.search(from_part)
+        first = first.group(1) if first else None
+        named = _HELO_RE.search(from_part)
+        paren = re.search(r"\(\s*([^\s()\[\]]+)\s*\[", from_part)
+        if named:   # Exim: the name after "from" is the looked-up one
+            helo, rdns = named.group(1), first
+        else:       # Postfix/Gmail: from HELO (RDNS [IP])
+            helo, rdns = first, paren.group(1) if paren else None
+        return {"ip": str(ip), "helo": _host(helo), "rdns": _host(rdns)}
     return None
+
+
+# rspamd symbol -> verdict shown in the dashboard; the first one present wins.
+SPF_SYMBOLS = (("R_SPF_ALLOW", "pass"), ("R_SPF_FAIL", "fail"), ("R_SPF_SOFTFAIL", "softfail"),
+               ("R_SPF_NEUTRAL", "neutral"), ("R_SPF_DNSFAIL", "error"), ("R_SPF_PERMFAIL", "error"),
+               ("R_SPF_NA", "none"))
+DMARC_SYMBOLS = (("DMARC_POLICY_REJECT", "fail"), ("DMARC_POLICY_QUARANTINE", "fail"),
+                 ("DMARC_POLICY_SOFTFAIL", "fail"), ("DMARC_POLICY_ALLOW", "pass"),
+                 ("DMARC_POLICY_ALLOW_WITH_FAILURES", "pass"), ("DMARC_DNSFAIL", "error"),
+                 ("DMARC_BAD_POLICY", "error"), ("DMARC_NA", "none"))
+
+
+def _auth(options: dict, table) -> str | None:
+    return next((verdict for sym, verdict in table if sym in options), None)
+
+
+def message_traits(msg: Message, options: dict) -> dict:
+    """SPF/DMARC verdicts and a few telling headers, for the dashboard.
+
+    SPF needs the sender's IP: without RSPAMD_PASS_IP rspamd can't check it,
+    which is stored as 'unchecked' rather than a misleading 'none'.
+    """
+    spf = _auth(options, SPF_SYMBOLS)
+    if not RSPAMD_PASS_IP and spf in (None, "none"):
+        spf = "unchecked"
+    mailer = _decode_hdr(msg.get("X-Mailer") or msg.get("User-Agent")).strip()
+    unsub = " ".join(_decode_hdr(msg.get("List-Unsubscribe")).split())
+    reply_to = parseaddr(_decode_hdr(msg.get("Reply-To")))[1].strip().lower()
+    return {
+        "spf": spf,
+        "dmarc": _auth(options, DMARC_SYMBOLS),
+        "mailer": mailer[:120] or None,
+        "newsletter": int(bool(unsub or msg.get("List-Id"))),
+        "list_unsub": unsub[:500] or None,
+        "reply_to": reply_to[:200] or None,
+    }
 
 
 def message_origin(msg: Message, options: dict) -> dict:
@@ -477,7 +543,7 @@ def message_origin(msg: Message, options: dict) -> dict:
     DKIM_TRACE lists each signature as 'domain:R', R being + (valid),
     - (invalid), ? (temporary error) or ~ (permanent error).
     """
-    hop = external_hop(msg)
+    hop = sending_server(msg)
     asn = next((o[4:] for o in options.get("ASN", []) if o.startswith("asn:")), None)
     trace = [t for t in options.get("DKIM_TRACE", []) if ":" in t]
     results = {t.rsplit(":", 1)[1] for t in trace}
@@ -490,11 +556,14 @@ def message_origin(msg: Message, options: dict) -> dict:
     else:
         dkim = "none"
     return {
-        "ip": hop[0] if hop else None,
+        "ip": hop["ip"] if hop else None,
+        "helo": hop["helo"] if hop else None,
+        "rdns": hop["rdns"] if hop else None,
         "asn": asn,
         "dkim": dkim,
         "dkim_detail": ", ".join(trace) or None,
         "dkim_aligned": int("R_DKIM_ALIGNED" in options),
+        **message_traits(msg, options),
     }
 
 
@@ -1185,12 +1254,17 @@ def run_cycle() -> None:
                 log.exception("%s failed", name)
 
 
+ORIGIN_COLUMNS = ("ip", "asn", "dkim", "dkim_detail", "dkim_aligned", "helo", "rdns", "spf", "dmarc",
+                  "mailer", "newsletter", "list_unsub", "reply_to")
+
+
 def backfill_origin() -> None:
-    """Fill IP/ASN/DKIM for logged inbox messages that predate those columns.
+    """Fill origin details for logged inbox messages that predate them.
 
     The inbox is opened read-only (EXAMINE) and messages are fetched with
     BODY.PEEK, so nothing in the mailbox changes. Only the origin columns are
-    written; verdicts and scores stay as they were.
+    written; verdicts and scores stay as they were. rspamd is asked again only
+    for rows without ASN/DKIM; the sending server's names come from headers.
     """
     with imap_login() as conn:
         typ, data = conn.select(_q(IMAP_INBOX), readonly=True)
@@ -1199,25 +1273,32 @@ def backfill_origin() -> None:
         uidvalidity = _resp_int(conn, "UIDVALIDITY")
         with db() as dbc:
             rows = dbc.execute(
-                """SELECT id, uid FROM logs WHERE account = ? AND uidvalidity = ?
-                   AND ip IS NULL AND dkim IS NULL ORDER BY id""",
+                """SELECT id, uid, dkim IS NULL OR (spf IS NULL AND dmarc IS NULL) FROM logs
+                   WHERE account = ? AND uidvalidity = ?
+                   AND ((ip IS NULL AND dkim IS NULL) OR (helo IS NULL AND rdns IS NULL)
+                        OR (spf IS NULL AND dmarc IS NULL) OR newsletter IS NULL) ORDER BY id""",
                 (ACCOUNT_NAME, uidvalidity),
             ).fetchall()
         done = missing = 0
-        for row_id, uid in rows:
+        for row_id, uid, need_rspamd in rows:
             raw_eml = fetch(conn, int(uid))
             if raw_eml is None:
                 missing += 1  # moved to spam or deleted since
                 continue
             msg = message_from_bytes(raw_eml)
-            origin = message_origin(msg, check_rspamd(raw_eml, msg)["options"])
             with db() as dbc:
-                dbc.execute(
-                    "UPDATE logs SET ip = ?, asn = ?, dkim = ?, dkim_detail = ?, dkim_aligned = ? WHERE id = ?",
-                    (origin["ip"], origin["asn"], origin["dkim"], origin["dkim_detail"], origin["dkim_aligned"], row_id),
-                )
+                if need_rspamd:
+                    origin = message_origin(msg, check_rspamd(raw_eml, msg)["options"])
+                else:
+                    hop = sending_server(msg) or {"ip": None, "helo": None, "rdns": None}
+                    # Only the header-based fields; the stored rspamd ones stay.
+                    origin = {**hop, **message_traits(msg, {})}
+                    origin.pop("spf"), origin.pop("dmarc")
+                cols = [c for c in ORIGIN_COLUMNS if c in origin]
+                dbc.execute(f"UPDATE logs SET {', '.join(c + ' = ?' for c in cols)} WHERE id = ?",
+                            (*(origin[c] for c in cols), row_id))
             done += 1
-            log.info("Backfilled UID %s: ip=%s dkim=%s", uid, origin["ip"], origin["dkim"])
+            log.info("Backfilled UID %s: ip=%s host=%s", uid, origin.get("ip"), origin.get("rdns") or origin.get("helo"))
     log.info("Backfill done: %d updated, %d no longer in %s", done, missing, IMAP_INBOX)
 
 

@@ -233,9 +233,41 @@ def test_dashboard_messages(web, db_path):
     page = client.get("/").text
     assert "<script>alert(1)</script>" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert "fold spam" in page and "fold inbox" in page and "→ Spam…" in page
-    assert "185.181.177.65" in page and "DKIM ✓" in page
+    assert "<span class='ip'>185.181.177.65</span>" in page and "DKIM ✓" in page
     assert "<span class='who'>Evil</span><span class='addr'>x@evil.example</span>" in page
     assert "data-addr='x@evil.example'" in page and "data-domain='evil.example'" in page
+
+
+def test_card_origin_line(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Named", ip="185.181.177.65", asn="15169", rdns="mta7.esp.example", helo="bulk.example")
+    add_log(db_path, subject="Helo only", ip="185.181.177.66", helo="laptop.local")
+    page = client.get("/").text
+    assert "<span class='host' title='reverse DNS: mta7.esp.example · HELO: bulk.example'>mta7.esp.example</span>" in page
+    assert "<span class='asn'>AS15169</span>" in page
+    assert "<span class='muted'>HELO</span> laptop.local</span>" in page
+
+
+def test_card_auth_pills_newsletter_mailer_and_reply_to(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Bulk", ip="185.181.177.65", spf="pass", dkim="valid", dkim_aligned=1, dmarc="pass",
+            newsletter=1, mailer="Inxmail EE 4.8", reply_to="help@shop.example")
+    add_log(db_path, subject="Phish", sender="Bank <alerts@bank.example>", spf="fail", dmarc="fail",
+            reply_to="payme@evil.example")
+    page = client.get("/").text
+    bulk = page[page.rindex("<article", 0, page.index("Bulk")):page.index("</article>", page.index("Bulk"))]
+    assert bulk.index("newsletter</span>") < bulk.index("SPF ✓") < bulk.index("DKIM ✓") < bulk.index("DMARC ✓")
+    assert "via Inxmail EE 4.8</span>" in bulk and "data-reply-to='help@shop.example'" in bulk
+    phish = page[page.rindex("<article", 0, page.index("Phish")):page.index("</article>", page.index("Phish"))]
+    assert "tag auth bad' title='The sending server is NOT allowed" in phish and "DMARC ✗" in phish
+    assert "data-reply-to='payme@evil.example'" in phish and "data-dmarc-fail='1'" in phish
+    assert "newsletter</span>" not in phish
+
+
+def test_reply_to_same_as_sender_is_left_out(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Plain", reply_to="news@shop.example")    # the default sender's address
+    assert "data-reply-to" not in client.get("/").text
 
 
 def test_dashboard_flags_spam_left_in_inbox(web, db_path):
