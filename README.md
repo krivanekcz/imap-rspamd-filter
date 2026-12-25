@@ -99,34 +99,42 @@ a minute. They only affect mail scored after the change.
 
 Adding a sender from a message's menu also moves **that message**:
 blacklisting moves it to the spam folder, whitelisting moves it back to INBOX.
-Each message shows a green INBOX or red SPAM badge for where it is. The
+Each message says which folder it is in, next to its verdict. The
 dashboard has no mailbox passwords: it queues the move in the database
 (`move_requests`) and the account's agent carries it out within a few seconds.
 Moves are skipped while `DRY_RUN` is on. A message that comes back to INBOX
 after being checked once (restored here or by hand in a mail client) is
 recognised by its content and not judged or moved again.
 
-## Message origin
+## Message cards
 
-Each message card shows where it came from and whether it is genuine:
+Each card in the dashboard has the same parts, in the same order:
 
-- **Origin line**: flag and country, IP and hostname of the server that handed
-  the message to your provider, read from the provider's own `Received`
-  header. The hostname is the provider's reverse-DNS lookup of that IP, or,
-  when there is none, the name the server announced itself with (`HELO`);
-  hover for both. Countries come from the free DB-IP database, downloaded when
-  the `web-ui` image is built and looked up locally, so no IP leaves the
-  server; rebuild the image now and then to refresh it. `AS…` is the network
-  (from rspamd). At the end, `via …` names the sending software (`X-Mailer` /
-  `User-Agent`) when the message says.
-- **SPF, DKIM, DMARC** pills: ✓ pass, ✗ fail, ? couldn't be checked, or not
-  published. DMARC is the one that answers "is the From address genuine".
-  Amber DKIM ✓ means a valid signature from a different domain than the
-  sender's (common with mailing lists). SPF needs the sender's IP:
-  `SPF n/a` means `RSPAMD_PASS_IP` is off for that account.
-- **newsletter**: the message has a `List-Unsubscribe` or `List-Id` header.
-- **Reply-To** (in the tap menu): where replies would go, when that isn't the
-  sender. Flagged amber when it's another domain and DMARC failed too.
+1. Subject and time, then the sender: the flag of the country the message was
+   sent from (the sending server's, by IP), name and address.
+2. A row of pills: **verdict and score**, **DKIM**, **SPF** and **DMARC**. A check is green when it passed, amber when in
+   doubt (e.g. an SPF softfail, or a DKIM signature from another domain), red
+   with a **⚠** when it failed, and grey when not published or not checked.
+   DMARC is the one that answers "is the From address genuine".
+3. Plain facts: account and current folder, how it got there (`caught by
+   provider`, `rescued`, `marked by you`), whether your sender lists
+   weighed in (`blacklisted by you`, `whitelisted by you`) and `newsletter` (it has
+   a `List-Unsubscribe` or `List-Id` header). A ⚠ line follows when the message
+   seems to be in the wrong folder.
+4. **Details** (tap, at the right), with the technical data:
+   - *Server, Hostname, HELO, Network*: the server that handed the message to
+     your provider, read from the provider's own `Received` header. Hostname is
+     the provider's reverse-DNS lookup of the IP, HELO the name the server
+     announced itself with. Countries come from the free DB-IP database,
+     downloaded when the `web-ui` image is built and looked up locally, so no
+     IP leaves the server; rebuild the image now and then to refresh it.
+   - *Sent with*: the sending software (`X-Mailer` / `User-Agent`).
+   - *DKIM, SPF, DMARC*: the result and what it means. SPF needs the sender's
+     IP: `not checked` means `RSPAMD_PASS_IP` is off for that account, or the
+     provider strips the envelope sender.
+   - *Reply-To*, when it isn't the sender. The tap menu shows it too, in amber
+     when it's another domain and DMARC failed.
+   - *Score* and rspamd's *Symbols*.
 
 Messages logged before this was added can be filled in afterwards; it reads
 the inbox read-only and only updates these fields:
@@ -137,7 +145,8 @@ docker compose exec agent-seznam python main.py --backfill-origin
 
 ## Dashboard tabs
 
-- **Overview**: verdicts, rspamd stats, recent messages, sender lists.
+- **Overview**: verdicts, recent messages (grouped by day when the period spans
+  several), accounts, sender lists, Bayes trainings.
 - **Logs**: live logs of every container in the stack (polled every 2 s),
   filterable by container or to errors/warnings only.
 - **Admin**:
@@ -154,6 +163,7 @@ docker compose exec agent-seznam python main.py --backfill-origin
     ham, skipping the ones the filter scored as spam or grayzone unless you
     marked them as not spam. Messages older than the filter (never checked)
     are learned, so clear spam out of INBOX first.
+  - **rspamd**: its own statistics, Bayes counts and version.
   - Container status and restart buttons, plus "Restart all"
   (unbound, redis, rspamd first, the dashboard last). Restart keeps the current
   config and image; after code or compose changes run `./deploy.sh` on the

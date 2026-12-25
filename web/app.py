@@ -878,160 +878,223 @@ def rspamd_html(rspamd: dict) -> tuple[str, str]:
       </div>
       <h3>Bayes</h3><div class='chips'>{bayes}</div>
       <h3>rspamd actions</h3>
-      <p class='muted small'>rspamd's own thresholds, not the agent's verdicts.</p>
+      <p class='muted small'>rspamd's own score levels, not the agent's verdicts. &ldquo;greylist&rdquo; is only a level
+      here: greylisting itself is off.</p>
       <div class='chips'>{actions}</div>"""
     return "up", body
 
 
-SPF_BADGE = {
-    "pass": ("ok", "SPF ✓", "The sending server is allowed to send for this domain"),
-    "fail": ("bad", "SPF ✗", "The sending server is NOT allowed to send for this domain"),
-    "softfail": ("warn", "SPF ~", "The domain says this server probably shouldn't send its mail (softfail)"),
-    "neutral": ("off", "SPF ?", "The domain makes no statement about this server (neutral)"),
-    "error": ("warn", "SPF ?", "SPF could not be checked (DNS or record error)"),
-    "none": ("off", "No SPF", "The domain publishes no SPF record"),
-    "unchecked": ("off", "SPF n/a", "Not checked: rspamd didn't get the sender's IP (RSPAMD_PASS_IP) or "
-                                    "the envelope sender (some providers, e.g. seznam.cz, strip Return-Path)"),
+# value -> (state, word, explanation) for the Details section.
+SPF_TEXT = {
+    "pass": ("ok", "pass", "the sending server is allowed to send for this domain"),
+    "fail": ("bad", "fail", "the sending server is NOT allowed to send for this domain"),
+    "softfail": ("warn", "softfail", "the domain says this server probably shouldn't send its mail"),
+    "neutral": ("", "neutral", "the domain makes no statement about this server"),
+    "error": ("warn", "error", "could not be checked (DNS or record error)"),
+    "none": ("", "none", "the domain publishes no SPF record"),
+    "unchecked": ("", "not checked", "the sender's IP or envelope sender is unknown "
+                                     "(some providers, e.g. seznam.cz, strip it)"),
 }
-DMARC_BADGE = {
-    "pass": ("ok", "DMARC ✓", "The From domain is genuine (SPF or DKIM aligned with it)"),
-    "fail": ("bad", "DMARC ✗", "The From domain is not proven: possibly spoofed"),
-    "error": ("warn", "DMARC ?", "DMARC could not be checked"),
-    "none": ("off", "No DMARC", "The From domain publishes no DMARC policy"),
+DKIM_TEXT = {
+    "valid": ("ok", "pass", "valid signature"),
+    "invalid": ("bad", "fail", "signature present but invalid"),
+    "error": ("warn", "error", "signature could not be checked"),
+    "none": ("", "none", "the message is not signed"),
 }
-DKIM_BADGE = {
-    "valid": ("ok", "DKIM ✓", "Valid DKIM signature"),
-    "invalid": ("bad", "DKIM ✗", "DKIM signature present but invalid"),
-    "error": ("warn", "DKIM ?", "DKIM signature could not be checked"),
-    "none": ("off", "No DKIM", "Message is not DKIM-signed"),
+DMARC_TEXT = {
+    "pass": ("ok", "pass", "the From domain is genuine"),
+    "fail": ("bad", "fail", "the From domain is not proven: possibly spoofed"),
+    "error": ("warn", "error", "could not be checked"),
+    "none": ("", "none", "the From domain publishes no DMARC policy"),
 }
 
 
-def origin_html(r) -> tuple[str, str]:
-    """(origin line, pills) for a card. The line: the sending server's flag,
-    country, IP, hostname and ASN, and the mail client. The pills: newsletter,
-    SPF, DKIM, DMARC. Parts are left out for rows logged before they were
-    recorded."""
-    keys = r.keys()
-    col = lambda k: r[k] if k in keys else None  # noqa: E731 - older rows lack newer columns
-    ip, dkim = col("ip"), col("dkim")
-    line, parts = "", []
+def _col(r, key: str):
+    """A column's value, or None for rows from before the column existed."""
+    return r[key] if key in r.keys() else None
+
+
+def auth_checks(r) -> list[tuple[str, str, str, str]]:
+    """(name, state, word, explanation) of each recorded check, for the pills and Details."""
+    out = []
+    for name, key, texts in (("DKIM", "dkim", DKIM_TEXT), ("SPF", "spf", SPF_TEXT), ("DMARC", "dmarc", DMARC_TEXT)):
+        value = _col(r, key)
+        if value not in texts:
+            continue
+        state, word, why = texts[value]
+        if key == "dkim":
+            sig = _col(r, "dkim_detail") or ""
+            domains = ", ".join(sorted({d.rsplit(":", 1)[0] for d in sig.split(", ") if ":" in d}))
+            if value == "valid" and not _col(r, "dkim_aligned"):
+                state, why = "warn", "valid signature, but from a different domain than the sender"
+            why += f" ({domains})" if domains else ""
+        out.append((name, state, word, why))
+    return out
+
+
+def pills_html(r, decision: str, cls: str) -> str:
+    """The card's one row of pills: verdict and score, DKIM, SPF, DMARC."""
+    pills = [f"<span class='pill verdict {cls}'>{e(decision)}<span class='score'>{r['score']:.1f}</span></span>"]
+    for name, state, word, why in auth_checks(r):
+        warn = "<span aria-hidden='true'>⚠</span> " if state == "bad" else ""
+        pills.append(f"<span class='pill {state}' title='{name} {word}: {e(why)}'>{warn}{name}</span>")
+    return f"<div class='pills'>{''.join(pills)}</div>"
+
+
+def details_html(r, addr: str) -> str:
+    """Everything technical about a message, as labelled rows. Rows without a
+    value (or logged before it was recorded) are left out."""
+    rows = []
+
+    def row(label: str, value: str) -> None:
+        rows.append(f"<dt>{label}</dt><dd>{value}</dd>")
+
+    if addr:
+        row("Address", e(addr))
+    reply_to = _col(r, "reply_to")
+    if reply_to and reply_to != addr:
+        row("Reply-To", e(reply_to))
+    ip = _col(r, "ip")
     if ip:
         c = country_of(ip)
-        rdns, helo = col("rdns"), col("helo")
-        if c:
-            parts.append(f"<span class='geo' title='{e(c[1])}'><span class='flag' aria-hidden='true'>"
-                         f"{flag(c[0])}</span>{e(c[0])}</span>")
-        parts.append(f"<span class='ip'>{e(ip)}</span>")
-        if rdns or helo:
-            title = " · ".join(x for x in (f"reverse DNS: {rdns}" if rdns else "reverse DNS: none",
-                                           f"HELO: {helo}" if helo else "") if x)
-            label = e(rdns) if rdns else f"<span class='muted'>HELO</span> {e(helo)}"
-            parts.append(f"<span class='host' title='{e(title)}'>{label}</span>")
-        if col("asn"):
-            parts.append(f"<span class='asn'>AS{e(col('asn'))}</span>")
-    if col("mailer"):
-        parts.append(f"<span class='mailer' title='Sent with: {e(col('mailer'))}'>via {e(col('mailer'))}</span>")
-    if parts:
-        line = f"<div class='origin'>{''.join(parts)}</div>"
-    pills = []
-    for value, badges in ((col("spf"), SPF_BADGE), (col("dmarc"), DMARC_BADGE)):
-        if value in badges:
-            cls, label, title = badges[value]
-            pills.append(f"<span class='tag auth {cls}' title='{e(title)}'>{label}</span>")
-    if dkim in DKIM_BADGE:
-        cls, label, title = DKIM_BADGE[dkim]
-        sig = col("dkim_detail") or ""
-        domains = ", ".join(sorted({d.rsplit(":", 1)[0] for d in sig.split(", ") if ":" in d}))
-        if dkim == "valid" and not col("dkim_aligned"):
-            cls, title = "warn", "Valid DKIM signature, but from a different domain than the sender"
-        title += f": {domains}" if domains else ""
-        pills.insert(1 if pills and col("spf") in SPF_BADGE else 0,
-                     f"<span class='tag auth {cls}' title='{e(title)}'>{label}</span>")
-    # SPF/DKIM/DMARC as one segmented pill, so the row stays short.
-    out = f"<span class='authset'>{''.join(pills)}</span>" if pills else ""
-    if col("newsletter"):
-        out = ("<span class='tag news' title='Mailing list or newsletter "
-               "(has an unsubscribe header)'>newsletter</span>") + out
-    return line, out
+        row("Server", f"<span class='ip'>{e(ip)}</span>" + (f" · {e(c[1])}" if c else ""))
+        rdns, helo = _col(r, "rdns"), _col(r, "helo")
+        if rdns:
+            row("Hostname", e(rdns))
+        if helo and helo != rdns:
+            row("HELO", e(helo))
+        if _col(r, "asn"):
+            row("Network", f"AS{e(_col(r, 'asn'))}")
+    if _col(r, "mailer"):
+        row("Sent with", e(_col(r, "mailer")))
+    for name, state, word, why in auth_checks(r):
+        row(name, f"<b class='{state}'>{word}</b> · {e(why)}")
+    score = f"{r['score']:.2f}"
+    if _col(r, "marked"):
+        score += f" · rspamd said {e(r['decision'])}, you marked it"
+    if r["dry_run"]:
+        score += " · dry run, never moved"
+    row("Score", score)
+    symbols = symbol_chips(r["symbols"])
+    if symbols:
+        row("Symbols", f"<div class='chips'>{symbols}</div>")
+    return f"<details><summary>Details</summary><dl>{''.join(rows)}</dl></details>"
 
 
-def folder_badge(folder: str, pending: str | None = None) -> str:
-    """Where the message is now: a neutral pill, so it doesn't read as a verdict."""
+def folder_fact(folder: str, pending: str | None = None) -> str:
+    """Where the message is now, or where it is being moved."""
     if pending:
-        return f"<span class='tag fold moving'>→ {'Spam' if pending == 'spam' else 'Inbox'}…</span>"
-    cls = "spam" if folder == "spam" else "inbox"
-    return (f"<span class='tag fold {cls}' title='Current folder'>"
-            f"{'Spam' if cls == 'spam' else 'Inbox'}</span>")
+        return f"<span class='fold moving'>→ {'Spam' if pending == 'spam' else 'Inbox'}…</span>"
+    return f"<span class='fold'>{'Spam' if folder == 'spam' else 'Inbox'}</span>"
+
+
+def card_head(subject: str | None, ts: str | None) -> str:
+    return f"""<div class='mhead'>
+        <div class='subject'>{e(subject) or "<span class='muted'>(no subject)</span>"}</div>
+        <span class='when'>{when(ts)}</span>
+      </div>"""
+
+
+def card_from(sender: str | None, ip: str | None = None) -> str:
+    """The sender, after the flag of the country the message was sent from."""
+    addr = sender_parts(sender)[0]
+    name = parseaddr(sender or "")[0].strip()
+    c = country_of(ip) if ip else None
+    country = (f"<span class='flag' role='img' title='Sent from {e(c[1])}' aria-label='Sent from {e(c[1])}'>"
+               f"{flag(c[0])}</span>") if c else ""
+    return (f"<div class='from' title='{e(sender)}'>{country}<span class='who'>{e(name or addr or sender or '')}</span>"
+            + (f"<span class='addr'>{e(addr)}</span>" if name and addr else "") + "</div>")
+
+
+def card_place(folder: str, account: str | None) -> str:
+    """'account › folder', or just the folder when the page shows one account."""
+    acct = f"<span class='acct'>{e(account)}</span> › " if account else ""
+    return f"<span class='fact'>{acct}{folder}</span>"
+
+
+def list_facts(symbols: str | None) -> list[str]:
+    """Whether the user's own sender lists weighed in when this was scored."""
+    names = [name for name, _ in parse_symbols(symbols)]
+    return [f"<span class='fact'>{word} by you</span>"
+            for prefix, word in (("USER_BLACKLIST_", "blacklisted"), ("USER_WHITELIST_", "whitelisted"))
+            if any(n.startswith(prefix) for n in names)]
+
+
+def by_day(rows, render, zone, headings: bool = True) -> str:
+    """Cards, newest first, under a heading per day in the viewer's time zone."""
+    out, last, today = [], None, datetime.now(zone).date()
+    for r in rows:
+        if headings:
+            try:
+                d = datetime.strptime(r["ts"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone(zone).date()
+            except (TypeError, ValueError):
+                d = last
+            if d and d != last:
+                last, ago = d, (today - d).days
+                name = {0: "Today", 1: "Yesterday"}.get(
+                    ago, f"{d:%A} {d.day} {d:%B}" + (f" {d.year}" if d.year != today.year else ""))
+                out.append(f"<h3 class='day'>{name}</h3>")
+        out.append(render(r))
+    return "".join(out)
 
 
 def message_html(r, show_account: bool = True) -> str:
-    marked = r["marked"] if "marked" in r.keys() else None
+    """A card: subject and time, sender, a row of pills, a line of plain facts
+    (account, folder, how it got there, category) and any problem with where the
+    message is. All else is under Details."""
+    marked = _col(r, "marked")
     decision = marked.upper() if marked else r["decision"]
     cls = VERDICT_CLASS.get(decision, "gray")
-    dry = " (dry run: never moved)" if r["dry_run"] else ""
-    verdict = (f"<span class='pill {cls}' title='rspamd score {r['score']:.2f}{dry}'>{e(decision)}"
-               f"<span class='score'>{r['score']:.1f}</span></span>")
-    tags = [folder_badge(r["folder"], r["pending_move"])]
+    found_in = None if marked else _col(r, "found_in")   # the user's verdict settles it
+    facts = [card_place(folder_fact(r["folder"], r["pending_move"]), r["account"] if show_account else None)]
+    alerts = []
     if marked:
-        # The user's verdict replaces rspamd's, and with it the warnings about it.
-        tags.append(f"<span class='tag mark' title='Marked by you; rspamd scored it as {e(r['decision'])}'>"
-                    f"marked {'spam' if marked == 'spam' else 'not spam'}</span>")
-        r = {**dict(r), "found_in": None, "decision": decision}
-    found_in = r["found_in"] if "found_in" in r.keys() else None
-    if decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"] \
-            and found_in != "spam" and not marked:
-        tags.append("<span class='tag warn' title='Scored as spam but still in INBOX'>not moved</span>")
-    if found_in == "spam":
-        if "rescued" in r.keys() and r["rescued"]:
-            tags.append("<span class='tag ok found' title='Whitelisted sender: moved back from Spam "
-                        "automatically'>rescued</span>")
+        facts.append("<span class='fact mark'>marked by you</span>")
+    elif found_in == "spam":
+        if _col(r, "rescued"):
+            facts.append("<span class='fact found'>rescued</span>")
         elif decision == "HAM" and r["folder"] == "spam":
-            tags.append("<span class='tag warn found' title='The mail provider put this in Spam, "
-                        "but rspamd scores it as ham'>likely not spam</span>")
+            alerts.append("<div class='alert place'>Probably not spam: your provider put it in Spam</div>")
         else:
-            tags.append("<span class='tag found' title='Put in Spam by the mail provider'>provider spam</span>")
-    origin, auth_pills = origin_html(r)
-    reply_to = r["reply_to"] if "reply_to" in r.keys() else None
-    dmarc_failed = ("dmarc" in r.keys()) and r["dmarc"] == "fail"
+            facts.append("<span class='fact found'>caught by provider</span>")
+    elif decision == "SPAM" and not r["dry_run"] and r["folder"] == "inbox" and not r["moved"]:
+        alerts.append("<div class='alert place'>Scored as spam but not moved</div>")
+    facts += list_facts(r["symbols"])
+    if _col(r, "newsletter"):
+        facts.append("<span class='fact'>newsletter</span>")
+
     addr, domain = sender_parts(r["sender"])
-    name = parseaddr(r["sender"] or "")[0].strip()
-    who = e(name or addr or r["sender"] or "")
+    reply_to = _col(r, "reply_to")
     menu = (
         f" data-addr='{e(addr)}' data-domain='{e(domain)}' data-log-id='{r['id']}' data-folder='{e(r['folder'])}'"
         + (f" data-reply-to='{e(reply_to)}'" if reply_to and reply_to != addr else "")
-        + (" data-dmarc-fail='1'" if dmarc_failed else "") +
+        + (" data-dmarc-fail='1'" if _col(r, "dmarc") == "fail" else "") +
         f" tabindex='0' role='button'"
         f" aria-haspopup='dialog' aria-label='Sender actions for {e(addr)}'"
         if addr else ""
     )
     return f"""
     <article class='msg {cls}{" menu" if addr else ""}'{menu}>
-      <div class='mhead'>
-        <div class='subject'>{e(r['subject']) or "<span class='muted'>(no subject)</span>"}</div>
-        <span class='when'>{when(r['ts'])}</span>
+      {card_head(r['subject'], r['ts'])}
+      {card_from(r['sender'], _col(r, 'ip'))}
+      {pills_html(r, decision, cls)}
+      <div class='foot'>
+        <div class='facts'>{''.join(facts)}</div>
+        {''.join(alerts)}
+        {details_html(r, addr)}
       </div>
-      <div class='from' title='{e(r['sender'])}'><span class='who'>{who}</span>{
-        f"<span class='addr'>{e(addr)}</span>" if name and addr else ""}{
-        f"<span class='acct'>{e(r['account'])}</span>" if show_account else ""}</div>
-      {origin}
-      <div class='tags'>{verdict}{''.join(tags)}{auth_pills}</div>
-      <details><summary>Symbols</summary><div class='chips'>{symbol_chips(r['symbols'])}</div></details>
     </article>"""
 
 
 def learned_html(r) -> str:
+    """A Bayes training, laid out like a message card."""
     cls = "spam" if r["kind"] == "spam" else "ham"
     return f"""
     <article class='msg {cls}'>
-      <div class='row'>
-        <span class='pill {cls}'>learn {e(r['kind'])}</span>
-        <span class='grow'></span>
-        <span class='muted small'>{when(r['ts'])}</span>
-      </div>
-      <div class='subject'>{e(r['subject']) or "<span class='muted'>(no subject)</span>"}</div>
-      <div class='muted small ellipsis'>{e(r['sender'])} · {e(r['account'])} / {e(r['folder'])}</div>
-      <div class='muted small'>{e(r['result'])}</div>
+      {card_head(r['subject'], r['ts'])}
+      {card_from(r['sender'])}
+      <div class='pills'><span class='pill verdict {cls}'>{e(cls)}</span></div>
+      <div class='facts'>{card_place(e(r['folder']), r['account'])}<span class='fact'>{e(r['result'])}</span></div>
     </article>"""
 
 
@@ -1056,6 +1119,7 @@ CSS = """
   color-scheme: dark;
   --bg: #000; --card: #0d0d0f; --card2: #16161a; --line: #24242a;
   --text: #ececf1; --muted: #8b8b96;
+  --r: 3px;
   --spam: #ff5a5f; --ham: #34d399; --gray: #fbbf24; --accent: #7c9cff;
 }
 * { box-sizing: border-box; }
@@ -1075,7 +1139,7 @@ header .ver { font-size: 0.72rem; color: var(--muted); overflow: hidden; text-ov
 h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
      margin: 0 0 10px; font-weight: 600; }
 h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px; min-width: 0; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 16px; min-width: 0; }
 .muted { color: var(--muted); }
 .small { font-size: 0.8rem; }
 .grow { flex: 1; }
@@ -1085,12 +1149,12 @@ h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .status { flex: none; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted);
-          background: var(--card); border: 1px solid var(--line); padding: 5px 10px; border-radius: 999px; }
-.status i { width: 8px; height: 8px; border-radius: 50%; background: var(--ham); box-shadow: 0 0 8px var(--ham); }
+          background: var(--card); border: 1px solid var(--line); padding: 5px 10px; border-radius: var(--r); }
+.status i { width: 8px; height: 8px; border-radius: 1px; background: var(--ham); box-shadow: 0 0 8px var(--ham); }
 .status.down i { background: var(--spam); box-shadow: 0 0 8px var(--spam); }
 
 .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-.tile { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 14px 16px; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; }
 .tile .label { font-size: 0.78rem; color: var(--muted); }
 .tile .value { font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
 .tile .sub { font-size: 0.78rem; color: var(--muted); }
@@ -1098,92 +1162,85 @@ h3 { font-size: 0.85rem; margin: 14px 0 8px; font-weight: 600; }
 
 .account + .account { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
 .account .name { font-weight: 600; flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--card2); margin: 10px 0 8px; gap: 2px; }
+.bar { display: flex; height: 8px; border-radius: var(--r); overflow: hidden; background: var(--card2); margin: 10px 0 8px; gap: 2px; }
 .bar span { min-width: 4px; }
 .bar .spam, .dot.spam { background: var(--spam); } .bar .ham, .dot.ham { background: var(--ham); }
 .bar .gray, .dot.gray { background: var(--gray); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.82rem; margin-bottom: 4px; }
-.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 1px; margin-right: 6px; }
 
 .kv { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
-.kv div { background: var(--card2); border-radius: 12px; padding: 8px 12px; display: flex; flex-direction: column; }
+.kv div { background: var(--card2); border-radius: var(--r); padding: 8px 12px; display: flex; flex-direction: column; }
 .kv span { font-size: 0.75rem; } .kv b { font-variant-numeric: tabular-nums; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; gap: 6px; align-items: center; font-size: 0.75rem; padding: 3px 9px;
-        border-radius: 999px; background: var(--card2); border: 1px solid var(--line); color: var(--text);
+        border-radius: var(--r); background: var(--card2); border: 1px solid var(--line); color: var(--text);
         font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; overflow-wrap: anywhere; }
 .chip b { font-weight: 600; color: var(--muted); }
 .chip.pos b { color: var(--spam); } .chip.neg b { color: var(--ham); }
 
 .list { display: grid; gap: 10px; }
-.msg { background: var(--card2); border-radius: 14px; padding: 11px 14px 10px; border-left: 3px solid var(--line);
-       min-width: 0; display: grid; gap: 3px; }
+.day { grid-column: 1 / -1; margin: 8px 0 0; font-size: 0.8rem; color: var(--muted); }
+.day:first-child { margin-top: 0; }
+.msg { background: var(--card2); border-radius: var(--r); padding: 11px 14px 10px; border-left: 3px solid var(--line);
+       min-width: 0; display: grid; gap: 3px; align-content: start; }
 .msg.spam { border-left-color: var(--spam); } .msg.ham { border-left-color: var(--ham); } .msg.gray { border-left-color: var(--gray); }
 .mhead { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .msg .subject { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere;
                 display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .mhead .when { flex: none; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .from { display: flex; gap: 6px; font-size: 0.8rem; color: var(--muted); min-width: 0; white-space: nowrap; }
+.from .flag { flex: none; }
 .from .who { color: #c4c4cc; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
 .from .addr { overflow: hidden; text-overflow: ellipsis; flex: 0 100 auto; min-width: 0; }
-.from .acct { margin-left: auto; flex: none; padding-left: 8px; }
-.tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; align-items: center; }
-.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 0.68rem; font-weight: 700;
-        letter-spacing: 0.05em; padding: 2px 9px; border-radius: 999px; text-transform: uppercase; line-height: 1.5; }
+.facts { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px;
+         font-size: 0.8rem; color: var(--muted); }
+.fact { overflow-wrap: anywhere; }
+.fact:not(:last-child)::after { content: " ·"; }
+.fold { color: #c4c4cc; }
+.fold.moving { animation: pulse 1.2s ease-in-out infinite; }
+.alert { font-size: 0.8rem; color: var(--gray); }
+.alert::before { content: "⚠ "; }
+.pills { display: flex; flex-wrap: wrap; gap: 3px; margin: 5px 0 2px; }
+.pill { display: inline-flex; align-items: center; gap: 4px; font-size: 0.68rem; font-weight: 600; line-height: 1.5;
+        padding: 2px 5px; border-radius: var(--r); white-space: nowrap; background: rgba(139,139,150,.14); color: var(--muted); }
+.pill.verdict { font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
 .pill .score { font-weight: 600; letter-spacing: 0; opacity: .8; font-variant-numeric: tabular-nums; }
-.pill.spam { background: rgba(255,90,95,.14); color: var(--spam); }
-.pill.ham { background: rgba(52,211,153,.14); color: var(--ham); }
-.pill.gray { background: rgba(251,191,36,.14); color: var(--gray); }
-.tag { display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; color: var(--muted); line-height: 1.5;
-       border: 1px solid var(--line); padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
-.tag.warn { color: var(--gray); border-color: rgba(251,191,36,.4); }
-.tag.ok { color: var(--ham); border-color: rgba(52,211,153,.4); }
-.tag.mark { color: var(--accent); border-color: rgba(124,156,255,.4); }
-.tag.fold { color: #c4c4cc; }
-.tag.fold::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-.tag.fold.inbox::before { background: var(--ham); } .tag.fold.spam::before { background: var(--spam); }
-.tag.fold.moving { color: var(--gray); border-style: dashed; animation: pulse 1.2s ease-in-out infinite; }
-.tag.fold.moving::before { background: var(--gray); }
-.tag.auth.ok { color: var(--ham); } .tag.auth.bad { color: var(--spam); border-color: rgba(255,90,95,.4); }
-.tag.auth.warn { color: var(--gray); }
-.tag.news { color: #b9a7ff; border-color: rgba(185,167,255,.35); }
-.authset { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
-.authset .tag { border: 0; border-radius: 0; padding: 1px 7px; }
-.authset .tag + .tag { border-left: 1px solid var(--line); }
-.authset .tag.bad { background: rgba(255,90,95,.12); }
-details { margin-top: 2px; }
+.pill.spam, .pill.bad { background: rgba(255,90,95,.14); color: var(--spam); }
+.pill.ham, .pill.ok { background: rgba(52,211,153,.14); color: var(--ham); }
+.pill.gray, .pill.warn { background: rgba(251,191,36,.14); color: var(--gray); }
+/* "Details" sits at the right end of the facts line; what it opens goes below. */
+.foot { position: relative; min-width: 0; }
+.foot .facts { padding-right: 68px; }
+.foot summary { position: absolute; top: -8px; right: -14px; padding: 9px 14px 10px; }
 summary { cursor: pointer; font-size: 0.72rem; color: var(--muted); list-style: none; padding: 2px 0; width: max-content; }
 summary::-webkit-details-marker { display: none; }
 summary::before { content: "▸ "; } details[open] summary::before { content: "▾ "; }
-details .chips { margin-top: 6px; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; margin: 6px 0 2px; font-size: 0.8rem; }
+dt { color: var(--muted); }
+dd { margin: 0; color: #c4c4cc; overflow-wrap: anywhere; }
+dd b { font-weight: 600; } dd b.ok { color: var(--ham); } dd b.bad { color: var(--spam); } dd b.warn { color: var(--gray); }
+dd .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; }
 
 @keyframes pulse { 50% { opacity: .45; } }
 .sheet .hint { margin: 14px 0 0; }
-.origin { display: flex; align-items: baseline; gap: 8px; font-size: 0.75rem; color: var(--muted);
-          min-width: 0; white-space: nowrap; }
-.origin .geo { display: inline-flex; align-items: baseline; gap: 4px; color: #c4c4cc; font-weight: 600; flex: none; }
-.origin .flag { font-size: 0.9rem; line-height: 1; }
-.origin .ip { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; color: #c4c4cc; flex: none; }
-.origin .host { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
-.origin .asn { flex: none; }
-.origin .mailer { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 2 auto; font-style: italic; }
 .attrib { text-align: center; font-size: 0.72rem; color: #55555f; margin: 4px 0 0; }
 .attrib a { color: inherit; }
 .msg.menu { cursor: pointer; transition: background .15s; -webkit-tap-highlight-color: transparent; }
 .msg.menu:hover, .msg.menu:focus-visible { background: #1c1c22; outline: none; }
 .chip.entry { padding-right: 4px; }
 .x { background: none; border: 0; color: var(--muted); font-size: 1rem; line-height: 1; padding: 2px 6px;
-     cursor: pointer; border-radius: 999px; }
+     cursor: pointer; border-radius: var(--r); }
 .x:hover { color: var(--text); background: var(--line); }
 
 dialog.sheet { border: 1px solid var(--line); background: var(--card); color: var(--text); padding: 0;
-  width: 100%; max-width: 100%; margin: auto 0 0; border-radius: 22px 22px 0 0;
+  width: 100%; max-width: 100%; margin: auto 0 0; border-radius: var(--r);
   padding-bottom: env(safe-area-inset-bottom); }
 dialog.sheet[open] { animation: up .18s ease-out; }
 dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
 @keyframes up { from { transform: translateY(30px); opacity: 0; } }
-.sheet .grab { width: 40px; height: 4px; border-radius: 4px; background: var(--line); margin: 10px auto 4px; }
+.sheet .grab { width: 40px; height: 4px; border-radius: var(--r); background: var(--line); margin: 10px auto 4px; }
 .sheet .body { padding: 8px 18px 18px; }
 .sheet .who { font-weight: 600; overflow-wrap: anywhere; margin: 4px 0 2px; }
 .sheet .reply { font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
@@ -1194,41 +1251,41 @@ dialog.sheet::backdrop { background: rgba(0,0,0,.7); }
 .sheet .group .label b { color: var(--text); font-weight: 600; }
 .sheet .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .sheet .group[data-kind="message"] .btns { margin-bottom: 8px; }
-.sheet button.act { font: inherit; font-size: 0.9rem; font-weight: 600; padding: 12px; border-radius: 14px;
+.sheet button.act { font: inherit; font-size: 0.9rem; font-weight: 600; padding: 12px; border-radius: var(--r);
   border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
 .sheet button.act.white { color: var(--ham); } .sheet button.act.black { color: var(--spam); }
 .sheet button.act.on.white { background: rgba(52,211,153,.14); border-color: rgba(52,211,153,.4); }
 .sheet button.act.on.black { background: rgba(255,90,95,.14); border-color: rgba(255,90,95,.4); }
 .sheet button.act:disabled, .sheet button.move:disabled { opacity: .5; }
 .sheet button.move { display: block; width: 100%; font: inherit; font-size: 0.9rem; font-weight: 600; padding: 12px;
-  border-radius: 14px; border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
+  border-radius: var(--r); border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
 .tile .sub .warn { color: var(--gray); }
-.sheet .cancel { display: block; width: 100%; margin-top: 16px; font: inherit; padding: 12px; border-radius: 14px;
+.sheet .cancel { display: block; width: 100%; margin-top: 16px; font: inherit; padding: 12px; border-radius: var(--r);
   border: 0; background: var(--line); color: var(--text); cursor: pointer; }
 .toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%);
-  background: #1c1c22; border: 1px solid var(--line); color: var(--text); padding: 10px 16px; border-radius: 999px;
+  background: #1c1c22; border: 1px solid var(--line); color: var(--text); padding: 10px 16px; border-radius: var(--r);
   font-size: 0.85rem; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10; max-width: 90vw; }
 .toast.show { opacity: 1; } .toast.err { color: var(--spam); }
 
-.tabs { display: flex; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+.tabs { display: flex; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r);
         padding: 4px; position: sticky; top: max(8px, env(safe-area-inset-top)); z-index: 5; }
-.tabs a { flex: 1; text-align: center; padding: 9px 10px; border-radius: 10px; color: var(--muted);
+.tabs a { flex: 1; text-align: center; padding: 9px 10px; border-radius: var(--r); color: var(--muted);
           text-decoration: none; font-weight: 600; font-size: 0.9rem; -webkit-tap-highlight-color: transparent; }
 .tabs a.on { background: var(--card2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
 .tab { display: grid; gap: 14px; min-width: 0; }
 .tab[hidden] { display: none; }
 code { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; font-size: 0.85em;
-       background: var(--card2); padding: 1px 5px; border-radius: 6px; }
+       background: var(--card2); padding: 1px 5px; border-radius: var(--r); }
 
-.btn { font: inherit; font-weight: 600; font-size: 0.9rem; padding: 10px 16px; border-radius: 12px;
+.btn { font: inherit; font-weight: 600; font-size: 0.9rem; padding: 10px 16px; border-radius: var(--r);
        border: 1px solid var(--line); background: var(--card2); color: var(--text); cursor: pointer; }
-.btn.small { font-size: 0.8rem; padding: 6px 12px; border-radius: 10px; }
+.btn.small { font-size: 0.8rem; padding: 6px 12px; border-radius: var(--r); }
 .btn.danger { color: var(--spam); border-color: rgba(255,90,95,.35); }
 .btn:disabled { opacity: .5; cursor: default; }
 
 .logs-card { position: relative; padding: 12px; }
 .logbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.fchip { font: inherit; font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+.fchip { font: inherit; font-size: 0.75rem; padding: 4px 10px; border-radius: var(--r); cursor: pointer;
          border: 1px solid var(--line); background: var(--card2); color: var(--muted); }
 .fchip.on { color: var(--text); border-color: var(--accent); }
 .periods { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 1px; }
@@ -1238,7 +1295,7 @@ code { font-family: ui-monospace, "SF Mono", "Roboto Mono", monospace; font-size
 .account a.name { color: inherit; text-decoration: none; }
 h2 .count { text-transform: none; letter-spacing: 0; font-weight: 500; margin-left: 4px; }
 .toggle { font-size: 0.8rem; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
-.logview { background: #050506; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px;
+.logview { background: #050506; border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px;
   height: calc(100dvh - 230px); min-height: 300px; overflow: auto; overscroll-behavior: contain;
   font: 11.5px/1.5 ui-monospace, "SF Mono", "Roboto Mono", monospace; }
 .logview .ln { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 0; }
@@ -1251,37 +1308,36 @@ h2 .count { text-transform: none; letter-spacing: 0; font-weight: 500; margin-le
 .thr-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .thr-val { font-size: 2rem; font-weight: 700; color: var(--spam); font-variant-numeric: tabular-nums; }
 .slider { -webkit-appearance: none; appearance: none; width: 100%; height: 28px; background: transparent; margin: 8px 0 2px; touch-action: pan-y; }
-.slider::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--ham), var(--gray) 35%, var(--spam)); }
-.slider::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--ham), var(--gray) 35%, var(--spam)); }
-.slider::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -10px; border-radius: 50%; background: var(--text); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--line); }
-.slider::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: var(--text); border: 3px solid var(--bg); }
+.slider::-webkit-slider-runnable-track { height: 6px; border-radius: var(--r); background: linear-gradient(90deg, var(--ham), var(--gray) 35%, var(--spam)); }
+.slider::-moz-range-track { height: 6px; border-radius: var(--r); background: linear-gradient(90deg, var(--ham), var(--gray) 35%, var(--spam)); }
+.slider::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -10px; border-radius: var(--r); background: var(--text); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--line); }
+.slider::-moz-range-thumb { width: 22px; height: 22px; border-radius: var(--r); background: var(--text); border: 3px solid var(--bg); }
 .scale { display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); }
 .row-btns { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .bayes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
-.bayes > div { background: var(--card2); border-radius: 14px; padding: 10px 14px; }
+.bayes > div { background: var(--card2); border-radius: var(--r); padding: 10px 14px; }
 .bayes b { font-size: 1.3rem; font-variant-numeric: tabular-nums; }
-.meter { height: 5px; border-radius: 3px; background: var(--line); margin-top: 6px; overflow: hidden; }
+.meter { height: 5px; border-radius: var(--r); background: var(--line); margin-top: 6px; overflow: hidden; }
 .meter > i { display: block; height: 100%; background: var(--accent); }
 .meter.full > i { background: var(--ham); }
-.learn-acc { background: var(--card2); border-radius: 14px; padding: 10px 14px; margin-top: 8px; }
+.learn-acc { background: var(--card2); border-radius: var(--r); padding: 10px 14px; margin-top: 8px; }
 .learn-acc .name { font-weight: 600; }
-.ctr { display: flex; align-items: center; gap: 12px; background: var(--card2); border-radius: 14px; padding: 12px 14px; }
+.ctr { display: flex; align-items: center; gap: 12px; background: var(--card2); border-radius: var(--r); padding: 12px 14px; }
 .ctr .info { flex: 1; min-width: 0; }
 .ctr .name { font-weight: 600; }
 .ctr .st { font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
-.ctr .led { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.ctr .led { width: 10px; height: 10px; border-radius: 1px; background: var(--muted); flex: none; }
 .ctr .led.ok { background: var(--ham); box-shadow: 0 0 8px var(--ham); }
 .ctr .led.warn { background: var(--gray); box-shadow: 0 0 8px var(--gray); }
 .ctr .led.bad { background: var(--spam); box-shadow: 0 0 8px var(--spam); }
 
 @media (min-width: 700px) {
   .tabs { max-width: 420px; }
-  dialog.sheet { max-width: 440px; margin: auto; border-radius: 22px; }
+  dialog.sheet { max-width: 440px; margin: auto; border-radius: var(--r); }
   .sheet .grab { display: none; }
   body { padding: 28px; }
   .tiles { grid-template-columns: repeat(4, 1fr); }
   .kv { grid-template-columns: repeat(4, 1fr); }
-  .top { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 }
 @media (min-width: 1000px) {
   .list.wide { grid-template-columns: 1fr 1fr; }
@@ -1290,15 +1346,10 @@ h2 .count { text-transform: none; letter-spacing: 0; font-weight: 500; margin-le
 
 JS = r"""
 const fmt = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit'});
-const day = new Intl.DateTimeFormat(undefined, {day: 'numeric', month: 'short'});
-const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-const today = startOfDay(new Date());
 document.querySelectorAll('time[datetime]').forEach(t => {
   const d = new Date(t.getAttribute('datetime').replace(' ', 'T'));
   if (isNaN(d)) return;
-  const diff = (today - startOfDay(d)) / 86400000;
-  // Today: just the time; otherwise the day too.
-  t.textContent = diff === 0 ? fmt.format(d) : (diff === 1 ? 'Yesterday' : day.format(d)) + ' ' + fmt.format(d);
+  t.textContent = fmt.format(d);   // the day is in the heading above
   t.title = d.toLocaleString();
 });
 document.getElementById('updated').textContent = fmt.format(new Date());
@@ -1378,21 +1429,23 @@ function openSheet(card) {
 function setFolderBadge(card, folder, moving) {
   const b = card.querySelector('.fold'); if (!b) return;
   const label = folder === 'spam' ? 'Spam' : 'Inbox';
-  b.className = 'tag fold ' + (moving ? 'moving' : folder);
+  b.className = moving ? 'fold moving' : 'fold';
   b.textContent = moving ? `→ ${label}…` : label;
-  if (!moving) card.dataset.folder = folder;
+  if (moving) return;
+  // Once it has moved, a warning about where it was no longer applies.
+  if (folder !== card.dataset.folder) card.querySelectorAll('.alert.place').forEach(t => t.remove());
+  card.dataset.folder = folder;
 }
 
 function setMarked(card, kind) {
   // Show the user's verdict in place of rspamd's, as the page does after a reload.
   const verdict = kind === 'spam' ? 'spam' : 'ham';
-  const pill = card.querySelector('.pill');
-  pill.className = 'pill ' + verdict; pill.firstChild.textContent = verdict.toUpperCase();
+  const pill = card.querySelector('.pill.verdict');
+  pill.className = 'pill verdict ' + verdict; pill.firstChild.textContent = verdict.toUpperCase();
   card.classList.remove('spam', 'ham', 'gray'); card.classList.add(verdict);
-  card.querySelectorAll('.tag.found, .tag.warn:not(.auth), .tag.mark').forEach(t => t.remove());
-  const tag = document.createElement('span'); tag.className = 'tag mark';
-  tag.title = 'Marked by you'; tag.textContent = kind === 'spam' ? 'marked spam' : 'marked not spam';
-  card.querySelector('.fold').after(tag);
+  card.querySelectorAll('.fact.found, .fact.mark, .alert.place').forEach(t => t.remove());
+  const mark = document.createElement('span'); mark.className = 'fact mark'; mark.textContent = 'marked by you';
+  card.querySelector('.fold').closest('.fact').after(mark);
 }
 
 async function followMove(move, card) {
@@ -1824,8 +1877,9 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
     span = (" yet" if period == "total" else " " + label.lower()) + (f" for {account}" if account else "")
     if account:
         label += f" · {account}"
-    messages = "".join(message_html(r, show_account=not account) for r in rows) or f"<p class='empty'>No messages{span}</p>"
-    trainings = "".join(learned_html(r) for r in learned) or f"<p class='empty'>Nothing learned{span}</p>"
+    many_days = period not in ("today", "yesterday")
+    messages = by_day(rows, lambda r: message_html(r, show_account=not account), zone, many_days) or f"<p class='empty'>No messages{span}</p>"
+    trainings = by_day(learned, learned_html, zone, many_days) or f"<p class='empty'>Nothing learned{span}</p>"
     checked = sum(r["cnt"] for r in stats)
     shown = f"Latest {len(rows)} of {checked}" if checked > len(rows) else f"{checked}"
     tz_name = getattr(zone, "key", "UTC")
@@ -1856,13 +1910,10 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
   {periods_html(period, account)}
   {accounts_nav_html(accounts, account, period)}
   {summary_html(stats, likely_ham, rescued)}
-  <div class="top">
-    <section class="card"><h2>Accounts</h2>{accounts_html(stats, period, account)}</section>
-    <section class="card"><h2>rspamd</h2>{rspamd_body}</section>
-  </div>
   <section class="card"><h2>Messages · {e(label)} <span class="count">{shown}</span></h2>
-    <p class="muted small">Tap a message to mark it as spam or not spam, or to whitelist or blacklist its sender.</p>
+    <p class="muted small">Tap a message to mark it, move it, or whitelist or blacklist its sender.</p>
     <div class="list wide">{messages}</div></section>
+  <section class="card"><h2>Accounts</h2>{accounts_html(stats, period, account)}</section>
   <section class="card"><h2>Sender lists</h2>
     <p class="muted small">Applied by rspamd to new mail within about a minute: blacklist adds +20 (spam),
     whitelist −20 (ham). Whitelisting needs the sender's domain to pass DMARC or aligned DKIM, so forged
@@ -1915,6 +1966,7 @@ def dashboard(request: Request, period: str = "today", account: str = ""):
       </div>
       <div id="learn-status"></div>
     </section>
+    <section class="card"><h2>rspamd</h2>{rspamd_body}</section>
     <section class="card">
       <h2>Containers</h2>
       <p class="muted small">Restart stops and starts a container with its current config and image.
