@@ -232,36 +232,104 @@ def test_dashboard_messages(web, db_path):
 
     page = client.get("/").text
     assert "<script>alert(1)</script>" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
-    assert "fold spam" in page and "fold inbox" in page and "→ Spam…" in page
-    assert "<span class='ip'>185.181.177.65</span>" in page and "DKIM ✓" in page
+    assert "<span class='fold'>Spam</span>" in page and "<span class='fold'>Inbox</span>" in page
+    assert "<span class='fold moving'>→ Spam…</span>" in page
+    assert "<span class='ip'>185.181.177.65</span>" in page and "<dt>DKIM</dt>" in page
     assert "<span class='who'>Evil</span><span class='addr'>x@evil.example</span>" in page
     assert "data-addr='x@evil.example'" in page and "data-domain='evil.example'" in page
 
 
-def test_card_origin_line(web, db_path):
+def card_of(page, subject):
+    at = page.index(subject)
+    return page[page.rindex("<article", 0, at):page.index("</article>", at)]
+
+
+def test_card_details_server(web, db_path):
     _, client = web
     add_log(db_path, subject="Named", ip="185.181.177.65", asn="15169", rdns="mta7.esp.example", helo="bulk.example")
     add_log(db_path, subject="Helo only", ip="185.181.177.66", helo="laptop.local")
+    add_log(db_path, subject="Bare")
     page = client.get("/").text
-    assert "<span class='host' title='reverse DNS: mta7.esp.example · HELO: bulk.example'>mta7.esp.example</span>" in page
-    assert "<span class='asn'>AS15169</span>" in page
-    assert "<span class='muted'>HELO</span> laptop.local</span>" in page
+    named = card_of(page, "Named")
+    assert "<dt>Hostname</dt><dd>mta7.esp.example</dd><dt>HELO</dt><dd>bulk.example</dd>" in named
+    assert "<dt>Network</dt><dd>AS15169</dd>" in named
+    helo = card_of(page, "Helo only")
+    assert "<dt>HELO</dt><dd>laptop.local</dd>" in helo and "<dt>Hostname</dt>" not in helo
+    assert "<dt>Server</dt>" not in card_of(page, "Bare")
 
 
-def test_card_auth_pills_newsletter_mailer_and_reply_to(web, db_path):
+def test_card_auth_newsletter_mailer_and_reply_to(web, db_path):
     _, client = web
     add_log(db_path, subject="Bulk", ip="185.181.177.65", spf="pass", dkim="valid", dkim_aligned=1, dmarc="pass",
             newsletter=1, mailer="Inxmail EE 4.8", reply_to="help@shop.example")
     add_log(db_path, subject="Phish", sender="Bank <alerts@bank.example>", spf="fail", dmarc="fail",
             reply_to="payme@evil.example")
     page = client.get("/").text
-    bulk = page[page.rindex("<article", 0, page.index("Bulk")):page.index("</article>", page.index("Bulk"))]
-    assert bulk.index("newsletter</span>") < bulk.index("SPF ✓") < bulk.index("DKIM ✓") < bulk.index("DMARC ✓")
-    assert "via Inxmail EE 4.8</span>" in bulk and "data-reply-to='help@shop.example'" in bulk
-    phish = page[page.rindex("<article", 0, page.index("Phish")):page.index("</article>", page.index("Phish"))]
-    assert "tag auth bad' title='The sending server is NOT allowed" in phish and "DMARC ✗" in phish
+    bulk = card_of(page, "Bulk")
+    assert "<span class='fact'>newsletter</span>" in bulk and "⚠" not in bulk
+    assert bulk.index("class='pill verdict") < bulk.index(">DKIM</span>") < bulk.index(">SPF</span>") \
+        < bulk.index(">DMARC</span>") < bulk.index("class='facts'")
+    assert bulk.index("<dt>DKIM</dt>") < bulk.index("<dt>SPF</dt>") < bulk.index("<dt>DMARC</dt>")
+    assert bulk.count("<b class='ok'>pass</b>") == 3
+    assert "<dd>Inxmail EE 4.8</dd>" in bulk and "data-reply-to='help@shop.example'" in bulk
+    phish = card_of(page, "Phish")
+    assert "<span aria-hidden='true'>⚠</span> SPF</span>" in phish and "<span aria-hidden='true'>⚠</span> DMARC</span>" in phish
+    assert "<b class='bad'>fail</b> · the sending server is NOT allowed" in phish
     assert "data-reply-to='payme@evil.example'" in phish and "data-dmarc-fail='1'" in phish
     assert "newsletter</span>" not in phish
+
+
+def test_card_flag_before_the_sender(web, db_path, monkeypatch):
+    mod, client = web
+    monkeypatch.setattr(mod, "country_of", lambda ip: ("CZ", "Czechia"))
+    add_log(db_path, subject="Local", ip="185.181.177.65", dkim="valid", dkim_aligned=1)
+    card = card_of(client.get("/").text, "Local")
+    assert "aria-label='Sent from Czechia'>🇨🇿</span><span class='who'>Shop</span>" in card
+    assert card.count("🇨🇿") == 1
+
+
+def test_card_triangle_only_on_failed_checks(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Mixed", spf="softfail", dkim="invalid", dmarc="none")
+    add_log(db_path, subject="Old row")
+    page = client.get("/").text
+    mixed = card_of(page, "Mixed")
+    assert mixed.count("⚠") == 1 and "<span aria-hidden='true'>⚠</span> DKIM</span>" in mixed
+    assert "class='pill warn' title='SPF softfail" in mixed and "class='pill ' title='DMARC none" in mixed
+    assert card_of(page, "Old row").count("<span class='pill") == 1     # nothing recorded: just the verdict
+
+
+def test_card_says_when_the_users_lists_decided(web, db_path):
+    _, client = web
+    add_log(db_path, subject="Blocked", symbols="USER_BLACKLIST_DOMAIN:20.0, DMARC_POLICY_ALLOW:-0.5")
+    add_log(db_path, subject="Trusted", symbols="USER_WHITELIST_FROM:-20.0")
+    add_log(db_path, subject="Neither", symbols="WHITELIST_DMARC:-7.0")
+    page = client.get("/").text
+    assert "blacklisted by you" in card_of(page, "Blocked") and "whitelisted by you" not in card_of(page, "Blocked")
+    assert "whitelisted by you" in card_of(page, "Trusted")
+    assert "listed by you" not in card_of(page, "Neither")
+
+
+def test_messages_grouped_by_local_day(web, db_path):
+    _, client = web
+    client.cookies.set("tz", PRAGUE)
+    add_log(db_path, subject="Older", ts="2020-01-01 12:00:00")
+    add_log(db_path, subject="Late", ts="2020-01-01 23:30:00")      # already 2 January in Prague
+    add_log(db_path, subject="Later", ts="2020-01-02 10:00:00")
+    add_log(db_path, subject="Fresh")
+    page = client.get("/?period=total").text
+    days = ["<h3 class='day'>Today</h3>", "Fresh", "<h3 class='day'>Thursday 2 January 2020</h3>", "Later", "Late<",
+            "<h3 class='day'>Wednesday 1 January 2020</h3>", "Older"]
+    assert [page.index(d) for d in days] == sorted(page.index(d) for d in days)
+    assert page.count("class='day'") == 3
+    assert "class='day'" not in client.get("/").text      # a single day needs no heading
+
+
+def test_overview_order_and_rspamd_on_admin(web, db_path):
+    _, client = web
+    page = client.get("/").text
+    order = ["<h2>Messages", "<h2>Accounts", "<h2>Sender lists", 'id="tab-admin"', "<h2>rspamd", "<h2>Containers"]
+    assert [page.index(x) for x in order] == sorted(page.index(x) for x in order)
 
 
 def test_reply_to_same_as_sender_is_left_out(web, db_path):
@@ -273,7 +341,7 @@ def test_reply_to_same_as_sender_is_left_out(web, db_path):
 def test_dashboard_flags_spam_left_in_inbox(web, db_path):
     _, client = web
     add_log(db_path, subject="Stuck", decision="SPAM", score=9, moved=0, folder="inbox")
-    assert "not moved" in client.get("/").text
+    assert "but not moved" in client.get("/").text
 
 
 # ------------------------------------------------------------------ provider spam check
@@ -284,10 +352,10 @@ def test_dashboard_flags_likely_ham_in_spam(web, db_path):
     add_log(db_path, subject="Pills", decision="SPAM", score=15, folder="spam", found_in="spam")
     add_log(db_path, subject="Rescued", decision="HAM", score=0.5, folder="inbox", found_in="spam")
     page = client.get("/").text
-    assert page.count("likely not spam</span>") == 1     # only the one still in spam
-    assert page.count("provider spam</span>") == 2
+    assert page.count("Probably not spam") == 1     # only the one still in spam
+    assert page.count("caught by provider</span>") == 2
     assert "1 in Spam folder" in page
-    assert "not moved</span>" not in page                 # provider spam is not ours to move
+    assert "but not moved" not in page                 # provider spam is not ours to move
 
 
 def test_dashboard_no_likely_ham_count_when_none(web, db_path):
@@ -373,7 +441,7 @@ def test_dashboard_shows_rescued(web, db_path):
     add_log(db_path, subject="Friend", decision="HAM", score=-18, folder="inbox", found_in="spam", rescued=1)
     page = client.get("/").text
     assert "rescued</span>" in page and "1 rescued" in page
-    assert "likely not spam</span>" not in page and "provider spam</span>" not in page
+    assert "Probably not spam" not in page and "caught by provider</span>" not in page
 
 
 # ------------------------------------------------------------------ time periods
@@ -508,8 +576,10 @@ def test_marked_message_shows_the_users_verdict(web, db_path):
     page = client.get("/").text
     at = page.index("Sneaky")
     card = page[page.rindex("<article", 0, at):page.index("</article>", at)]
-    assert "class='pill spam'" in card and ">SPAM<span class='score'>1.0<" in card and "marked spam</span>" in card
-    assert "likely not spam" not in card and "provider spam" not in card
+    assert "class='pill verdict spam'" in card and ">SPAM<span class='score'>1.0<" in card and "marked by you</span>" in card
+    assert "Probably not spam" not in card and "caught by provider" not in card
+    assert "rspamd said HAM, you marked it" in card
+    assert "Probably not spam" in card_of(page, "Unsure")
     # Counted as spam, and no longer as ham in the Spam folder (only the unmarked one is).
     assert "1 in Spam folder" in page
 
@@ -518,5 +588,5 @@ def test_marked_not_spam_counts_as_ham(web, db_path):
     _, client = web
     add_log(db_path, subject="Friend", decision="SPAM", score=12, moved=1, folder="inbox", marked="ham")
     page = client.get("/").text
-    assert "marked not spam</span>" in page and "class='pill ham'" in page and ">HAM<span class='score'>" in page
-    assert "not moved</span>" not in page
+    assert "marked by you</span>" in page and "class='pill verdict ham'" in page and ">HAM<span class='score'>" in page
+    assert "but not moved" not in page
